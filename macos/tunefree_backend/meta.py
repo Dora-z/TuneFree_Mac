@@ -173,6 +173,7 @@ class Client(object):
         self._disabled = False
         self._lock = threading.Lock()
         self._covers = {}
+        self._cover_locks = {}
 
     @property
     def available(self):
@@ -335,6 +336,13 @@ class Client(object):
         """下载专辑封面（800×800，退而求其次 500），缓存到本机；返回本地路径或 None。"""
         if not album_mid:
             return None
+        # 仅合并同一专辑的请求，其他专辑仍可并发下载。
+        with self._lock:
+            lock = self._cover_locks.setdefault(album_mid, threading.Lock())
+        with lock:
+            return self._load_cover(album_mid, allow_network)
+
+    def _load_cover(self, album_mid, allow_network):
         with self._lock:
             if album_mid in self._covers:
                 return self._covers[album_mid]

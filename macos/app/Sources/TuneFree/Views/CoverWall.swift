@@ -1,5 +1,6 @@
 import AppKit
 import CoreImage
+import ImageIO
 import SwiftUI
 
 /// 封面墙：选好文件夹后的主区域。每首歌一张封面，转换状态直接画在封面上。
@@ -13,8 +14,8 @@ struct CoverWallView: View {
     /// 按列表顺序跟随当前阶段，避免并行完成事件把焦点拉来拉去。
     private var followTarget: String? {
         guard model.phase == .running, !model.cancelling else { return nil }
-        let status: TrackStatus = model.stage == "转码" ? .transcoding : .decrypting
-        return visible.first(where: { $0.status == status })?.id
+        if filter == .all { return model.activeIndex.map { model.tracks[$0].id } }
+        return visible.first(where: { $0.status.isActive })?.id
     }
 
     enum Filter: String, CaseIterable, Identifiable {
@@ -77,6 +78,16 @@ struct CoverWallView: View {
                                 ForEach(visible) { track in
                                     CoverTile(track: track)
                                         .id(track.id)
+                                        .task(id: track.coverPath, priority: .utility) {
+                                            guard filter == .all, track.coverPath != nil else { return }
+                                            let paths = model.upcomingCovers(after: track.path)
+                                            guard !paths.isEmpty else { return }
+                                            do { try await Task.sleep(for: .milliseconds(120)) }
+                                            catch { return }
+                                            for path in paths where !Task.isCancelled {
+                                                _ = await CoverCache.shared.thumbnail(path, pixels: 360)
+                                            }
+                                        }
                                         .background(GeometryReader { geometry in
                                             Color.clear.preference(key: CoverFramePreference.self,
                                                 value: [track.id: geometry.frame(in: .named("coverViewport"))])
@@ -115,7 +126,6 @@ struct CoverWallView: View {
                             }
                         }
                         .onChange(of: filter) { followedID = nil }
-                        .onChange(of: model.stage) { followedID = nil }
                         // Keep the native scroller outside any SwiftUI mask/hit-test layer.
                         .overlay(alignment: .top) {
                             LinearGradient(colors: [Theme.ink, Theme.ink.opacity(0)],
@@ -394,12 +404,14 @@ private struct StatusDot: View {
 
 struct CoverArt: View {
     let track: Track
+    var pixels = 360
+    @State private var loaded: (path: String, image: CGImage)?
 
     var body: some View {
         GeometryReader { geo in
             let side = geo.size.width
-            if let path = track.coverPath, let image = CoverCache.image(path, side: 360) {
-                Image(nsImage: image)
+            if let loaded, loaded.path == track.coverPath {
+                Image(decorative: loaded.image, scale: 1)
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fill)
@@ -409,6 +421,13 @@ struct CoverArt: View {
                 placeholder(side)
             }
         }
+        .task(id: track.coverPath) {
+            guard let path = track.coverPath else { loaded = nil; return }
+            let image = await CoverCache.shared.thumbnail(path, pixels: pixels)
+            guard !Task.isCancelled else { return }
+            loaded = image.map { (path, $0) }
+        }
+        .onDisappear { loaded = nil }
     }
 
     private func placeholder(_ side: CGFloat) -> some View {
@@ -444,37 +463,45 @@ struct CoverArt: View {
 }
 
 /// 封面缩略图缓存（同一张专辑多首歌共用，不重复解码 800×800 的 JPEG）
-enum CoverCache {
-    private static let cache = NSCache<NSString, NSImage>()
+actor CoverCache {
+    static let shared = CoverCache()
+    private let cache = NSCache<NSString, CGImage>()
+    private lazy var context = CIContext(options: [.useSoftwareRenderer: false])
 
-    static func image(_ path: String, side: CGFloat = 96) -> NSImage? {
-        let key = "\(Int(side))|\(path)" as NSString
-        if let hit = cache.object(forKey: key) { return hit }
-        guard let full = NSImage(contentsOfFile: path) else { return nil }
-        let thumb = NSImage(size: NSSize(width: side, height: side))
-        thumb.lockFocus()
-        NSGraphicsContext.current?.imageInterpolation = .high
-        full.draw(in: NSRect(x: 0, y: 0, width: side, height: side))
-        thumb.unlockFocus()
-        cache.setObject(thumb, forKey: key)
-        return thumb
+    private init() {
+        cache.totalCostLimit = 64 * 1024 * 1024
+        cache.countLimit = 240
     }
 
-    /// 背景用：事先虚化好的封面（比实时 blur 平滑，也不吃 GPU）
-    static func blurred(_ path: String) -> NSImage? {
+    func clear() { cache.removeAllObjects() }
+
+    func thumbnail(_ path: String, pixels: Int) -> CGImage? {
+        guard !Task.isCancelled else { return nil }
+        let key = "\(pixels)|\(path)" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: pixels,
+        ]
+        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+        return image
+    }
+
+    func blurred(_ path: String) -> CGImage? {
         let key = "blur|\(path)" as NSString
         if let hit = cache.object(forKey: key) { return hit }
-        guard let source = CIImage(contentsOf: URL(fileURLWithPath: path)) else { return nil }
-        let side: CGFloat = 240
-        let scale = side / max(source.extent.width, 1)
-        let small = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let thumb = thumbnail(path, pixels: 240) else { return nil }
+        let small = CIImage(cgImage: thumb)
         let blurred = small.clampedToExtent()
             .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 22])
             .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.35])
             .cropped(to: small.extent)
-        guard let cg = CIContext(options: [.useSoftwareRenderer: false]).createCGImage(blurred, from: small.extent) else { return nil }
-        let image = NSImage(cgImage: cg, size: NSSize(width: side, height: side))
-        cache.setObject(image, forKey: key)
+        guard let image = context.createCGImage(blurred, from: small.extent) else { return nil }
+        cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
         return image
     }
 }
@@ -503,18 +530,15 @@ struct CoverBackdrop: View {
 
     /// 背景用哪张封面：每个文件夹定一次就不再变。
     /// （跟着「正在处理的那首」换，并行转码时一秒换好几次，整个窗口一直闪）
-    @State private var pinned: String?
-
-    private var firstCover: String? {
-        model.tracks.first(where: { $0.coverPath != nil })?.coverPath
-    }
+    private var pinned: String? { model.firstCoverPath }
+    @State private var backdrop: CGImage?
 
     var body: some View {
         ZStack {
             Theme.ink
-            if let path = pinned, let image = CoverCache.blurred(path) {
+            if let path = pinned, let image = backdrop {
                 GeometryReader { geo in
-                    Image(nsImage: image)
+                    Image(decorative: image, scale: 1)
                         .resizable()
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fill)
@@ -528,10 +552,12 @@ struct CoverBackdrop: View {
             // 压一层底色，保证文字对比
             Theme.ink.opacity(scheme == .dark ? 0.55 : 0.6)
         }
-        .animation(.easeInOut(duration: 1.2), value: pinned)
-        .onChange(of: model.inputURL) { pinned = nil }
-        .onChange(of: firstCover, initial: true) { _, cover in
-            if pinned == nil { pinned = cover }
+        .task(id: pinned) {
+            backdrop = nil
+            guard let pinned else { return }
+            let image = await CoverCache.shared.blurred(pinned)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 1.2)) { backdrop = image }
         }
         .ignoresSafeArea()
     }

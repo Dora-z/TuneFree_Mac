@@ -118,7 +118,9 @@ app/
 `info`（`--info --json`，列表里的格式/布局/是否需要登录态）、`progress`、`log`、
 `decrypt-ok` / `decrypt-skip` / `decrypt-fail`、`tags`（最终标签 + 封面路径，列表里显示封面和专辑）、
 `transcode-ok` / `transcode-skip` / `transcode-fail`、`result`。
-停止按钮发 SIGINT，后端做完当前这首后退出（退出码 130）。
+解密和转码可以并行。`decrypt-start` 和 `transcode-start` 标出正在处理的歌曲，进度环按每首的解密和转码完成情况加权，右栏计数显示已经结束的歌曲数（含失败和跳过）。停止按钮发 SIGINT，后端等已启动的工作线程结束后退出（退出码 130）。
+
+封面墙用 ImageIO 在后台解码缩略图，显示当前封面后预读下一组。首页和封面墙共享 NSCache，缓存目标为 64 MiB、最多 240 项。设置页清空封面缓存时也会清理内存缓存。
 
 ## 导入与失败重试
 

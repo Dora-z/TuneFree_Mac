@@ -221,6 +221,16 @@ class WriteTagsTest(unittest.TestCase):
         self.assertTrue(flac.has_picture)
         self.assertIn("第一句", flac.tags.get("lyrics", ""))
 
+    def test_lossless_only_writes_tags_and_cover(self):
+        opts = Options(input_dir=self.in_dir, no_mp3=True, write_lrc=True)
+        result = job.run(opts)
+        self.assertEqual(result.mp3_ok, 0)
+        flac = tags.read_source(os.path.join(opts.flac_dir, "歌手甲-示例歌名.flac"))
+        self.assertEqual(flac.tags.get("album"), "示例专辑")
+        self.assertTrue(flac.has_picture)
+        self.assertIn("第一句", flac.tags["lyrics"])
+        self.assertTrue(os.path.isfile(os.path.join(opts.flac_dir, "歌手甲-示例歌名.lrc")))
+
     def test_关掉联网就只用本地标签(self):
         events = []
         opts = Options(input_dir=self.in_dir, bitrate="128k", online_tags=False)

@@ -57,6 +57,13 @@ python3 main.py -i /tmp/tf-samples -o /tmp/tf-samples/_out --verify
 
 退出码：`0` 正常，`1` 没有产出（目录里没文件 / 全部失败），`130` 被中断。
 
+## 增量导出
+
+- 解密一首就可以开始转码。最多同时转码 `-j` 指定的首数，再加一个正在解密或等待的文件。长任务每 5 秒根据系统负载和 macOS 内存压力调节并发数，压力下降后逐步恢复。中间文件放在本次任务专属的临时目录，导出成功才替换对应目标。再次选择「仅 MP3」不会清理之前保留的 FLAC 或 OGG。
+- 同一批次的输出共享一套文件名。即使源文件格式不同，重名也会自动加上 ` (2)`、` (3)` 等后缀。`.qmc0` 和 `.qmc3` 解出的 MP3 直接放进 `mp3/`，不重新编码。
+- 输出根目录的隐藏文件 `.tunefree.sqlite3` 记录源路径和目标路径的摘要、大小、修改时间和相关导出选项。修改源文件、码率或标签设置后，受影响的输出会重新生成。记录仅保存在本地。
+- 已有产物通过容器检查后才会复用。没有索引时（包括旧版本导出的文件）无法确认原始来源和设置，按文件名和容器判断。需要确保重新生成时可用 `--force`。容器检查不能替代完整播放验证。
+
 ## 前端怎么接
 
 ### 方式 A：子进程 + 进度协议
@@ -80,6 +87,8 @@ python3 main.py -i /tmp/tf-samples -o /tmp/tf-samples/_out --verify
 {"event":"tags","input":"/out/flac/a.flac","online":true,"title":"...","artist":"甲/乙","album":"...","year":"2007","cover":"~/Library/Caches/TuneFree/covers/xxx.jpg","lyrics":true}
 {"event":"result","result":{"files_found":10,"decrypted":9,"decrypt_failed":1,"mp3_ok":9,...}}
 ```
+
+`decrypt-start` 和 `transcode-start` 分别标记某首歌曲开始解密和开始处理输出。两阶段的事件可能交错，进度按阶段独立计数，转码总数会扣除已知的解密失败项。用 `decrypt-ok` 或 `decrypt-skip` 的 `output` 关联后续事件的 `input`，该路径用于标识中间产物，可能不会实际保留。最终文件以 `transcode-ok` 或 `transcode-skip` 的 `output` 为准。
 
 另有 `decrypt-skip` / `transcode-skip` / `transcode-fail`；`--info --json` 输出 `info` 事件，加 `--covers` 再输出
 `preview` 事件（`input`、`title`、`artist`、`album`、`year`、`cover` 本地路径）。
@@ -284,7 +293,8 @@ macos/
 │   ├── meta.py                  联网补全标签：歌曲详情、搜索、封面、歌词，结果校验
 │   ├── id3.py                   给 MP3 写标准 USLT 歌词帧
 │   ├── trim.py                  去掉解密后音频末尾多余的非音频字节
-│   ├── job.py                   扫描 → 解密 → 转码的编排，进度/取消/并发
+│   ├── job.py                   解密与转码流水线，进度/取消/并发
+│   ├── outputs.py               整批文件命名、增量索引与原子替换
 │   ├── verify.py                OGG/FLAC/MP3 容器校验
 │   └── selftest.py              向量 + 端到端自检
 ├── app/                         SwiftUI 图形界面 + 打包脚本

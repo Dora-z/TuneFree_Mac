@@ -16,10 +16,15 @@ phase 取值 ``"解密"`` / ``"转码"``，与命令行输出的 ``@@PROGRESS`` 
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
+import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 
+from .outputs import ExportIndex, Output
 from . import audio, decrypt, id3, verify
 from . import meta as meta_mod
 from . import tags as tags_mod
@@ -85,7 +90,7 @@ class Result(object):
             return False
         if self.files_found == 0:
             return False
-        return self.decrypted + self.decrypt_skipped > 0
+        return self.decrypted + self.decrypt_skipped > self.mp3_failed
 
     def to_dict(self):
         return {
@@ -162,15 +167,43 @@ def scan_inputs(root):
     return decrypt.scan(root)
 
 
-def _force_remove(path, attempts=5, delay=0.2):
-    for _ in range(attempts):
+def _memory_pressure():
+    if sys.platform == "darwin":
         try:
-            if os.path.exists(path):
-                os.unlink(path)
-            return True
-        except OSError:
-            time.sleep(delay)
-    return False
+            return int(subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+                stderr=subprocess.DEVNULL, timeout=0.5))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    return 1
+
+
+def _worker_limit(current, maximum):
+    """只限制新提交的任务，压力恢复后逐个增加，始终尊重用户设置的上限。"""
+    pressure = _memory_pressure()
+    if pressure >= 4:
+        return 1
+    cores = os.cpu_count() or 1
+    try:
+        load = os.getloadavg()[0] / cores
+    except (AttributeError, OSError):
+        load = 0
+    if pressure >= 2 or load >= 1.5:
+        return min(current, max(1, maximum // 2))
+    if load <= 1:
+        return min(maximum, current + 1)
+    return current
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    target: Output
+    path: str
+    generated: bool
+    mp3_ready: bool
+    original_signature: str
+    mp3_signature: str
+    hints: tuple = (None, None)
 
 
 class Job(object):
@@ -181,9 +214,7 @@ class Job(object):
         self.on_file = on_file or (lambda event: None)
         self._cancel = False
         self.result = Result()
-        self._hints = {}          # 解密产物路径 → (song_id, media_mid)，转码时联网查标签用
         self._meta = None
-        self._outputs = []
 
     # ---------------------------------------------------------- 控制 ----
     def cancel(self):
@@ -217,219 +248,213 @@ class Job(object):
             result.finished_at = time.time()
             return result
 
-        self.log("找到 %d 个文件，开始解密…" % len(files))
-        self._decrypt_stage(files)
-
-        if self._cancel:
-            result.cancelled = True
-            self.log("已中断", "warning")
-            result.finished_at = time.time()
-            return result
-
-        self._transcode_stage()
-
-        result.finished_at = time.time()
-        return result
-
-    # -------------------------------------------------------- 解密阶段 ----
-    def _decrypt_stage(self, files):
-        opts = self.options
-        result = self.result
-        total = len(files)
-        used = {}   # 输出路径 → 源文件，给不同子目录里的同名歌曲去重
-
-        destinations = {}
-        for src in (opts.batch_files or files):
-            ext = decrypt.output_extension(src) or "bin"
-            stem = os.path.splitext(os.path.basename(src))[0]
-            destinations[src] = _unique_path(opts.flac_dir, stem, ext, used, src)
-
-        for index, src in enumerate(files, 1):
-            if self._cancel:
-                result.cancelled = True
-                break
-
-            name = os.path.basename(src)
-            dst, deduped = destinations[src]
-            if deduped:
-                self.log("同名冲突，改名为 %s" % os.path.basename(dst), "warning")
-
-            if os.path.exists(dst) and not opts.force:
-                result.decrypt_skipped += 1
-                self._outputs.append(dst)
-                if opts.online_tags:
-                    try:
-                        found = decrypt.probe(src)
-                        self._hints[dst] = (found.get("song_id"), found.get("mid"))
-                    except Exception:
-                        pass
-                self.on_progress(Progress("解密", index, total, name))
-                self.on_file({"event": "decrypt-skip", "input": src, "output": dst})
-                continue
-
-            try:
-                info = decrypt.decrypt_file(src, dst, ekey=opts.ekey, overwrite=True,
-                                            auto_ekey=opts.auto_ekey,
-                                            authst=opts.authst, uin=opts.uin)
-            except decrypt.DecryptError as exc:
-                result.decrypt_failed += 1
-                result.errors.append(FileError(src, "decrypt", exc.reason, str(exc)))
-                self.log("解密失败：%s — %s" % (name, exc), "error")
-                self.on_file({"event": "decrypt-fail", "input": src,
-                              "reason": exc.reason, "message": str(exc)})
-            except Exception as exc:  # 兜底，别让一个文件打断整批
-                result.decrypt_failed += 1
-                result.errors.append(FileError(src, "decrypt", "unexpected", str(exc)))
-                self.log("解密异常：%s — %s" % (name, exc), "error")
-                self.on_file({"event": "decrypt-fail", "input": src,
-                              "reason": "unexpected", "message": str(exc)})
-            else:
-                result.decrypted += 1
-                self._outputs.append(dst)
-                self._hints[dst] = (info.get("song_id"), info.get("mid"))
-                note = ""
-                if opts.verify_output:
-                    check = verify.verify_file(dst)
-                    note = "，容器校验 %s" % ("通过" if check.get("ok") else "未通过")
-                    if not check.get("ok"):
-                        result.errors.append(FileError(src, "verify", "bad-container",
-                                                       str(check.get("detail"))))
-                if info.get("trimmed_bytes"):
-                    note += "，去掉末尾 %d 字节非音频数据" % info["trimmed_bytes"]
-                self.log("解密成功：%s → %s%s" % (name, os.path.basename(dst), note))
-                self.on_file({"event": "decrypt-ok", "input": src, "output": dst, "info": info})
-
-            self.on_progress(Progress("解密", index, total, name))
-
-        if result.decrypted or result.decrypt_skipped:
-            self.log("解密阶段完成：成功 %d，失败 %d，跳过 %d"
-                     % (result.decrypted, result.decrypt_failed, result.decrypt_skipped))
-        elif result.decrypt_failed:
-            self.log("解密全部失败，没有可转码的文件", "error")
-
-    # -------------------------------------------------------- 转码阶段 ----
-    def _transcode_stage(self):
-        opts = self.options
-        result = self.result
-
-        # Only this run's successful/skipped decrypt outputs may be transcoded.
-        paths = list(dict.fromkeys(self._outputs))
-        ogg_files = [p for p in paths if p.lower().endswith(".ogg")]
-        jobs = [(p, os.path.basename(p)) for p in paths
-                if p.lower().endswith((".flac", ".ogg"))]
-        if not jobs:
-            self.log("没有可转码的 FLAC/OGG 文件")
-            return
-
-        ffmpeg_path = opts.ffmpeg_path
-        need_ffmpeg = not opts.no_mp3 or bool(ogg_files)
-        if need_ffmpeg:
-            try:
-                ffmpeg_path = ffmpeg_path or audio.require_ffmpeg()
-            except audio.FFmpegMissing as exc:
-                self.log(str(exc), "error")
-                affected = [(src, name) for src, name in jobs if not opts.no_mp3 or src.lower().endswith(".ogg")]
-                result.mp3_failed = len(affected)
-                for src, _ in affected:
-                    result.errors.append(FileError(src, "transcode", "ffmpeg", str(exc)))
-                    self.on_file({"event": "transcode-fail", "input": src,
-                                  "reason": "ffmpeg", "message": str(exc)})
-                return
-            self.log("ffmpeg：%s" % ffmpeg_path)
-
-        total = len(jobs)
-        self.log("找到 %d 个音频，开始转码…" % total)
+        self.log("找到 %d 个文件，开始转换…" % len(files))
+        self._ffmpeg = opts.ffmpeg_path or audio.find_ffmpeg()
         if opts.online_tags:
             self._meta = meta_mod.Client(cache_dir=opts.meta_cache_dir, log=self.on_log)
-            self.log("联网补全标签：开（封面 / 专辑 / 年份 / 歌词，查到的结果和文件对得上才用）")
-
-        tally = _Tally()
-        self._online_hits = 0
-        self._online_misses = 0
+        self._online_hits = self._online_misses = 0
         self._count_lock = threading.Lock()
-
-        def handle(item):
-            src, name = item
-            if self._cancel:
-                return
-            ext = os.path.splitext(name)[1].lower()
-            mp3_path = os.path.join(opts.mp3_dir, os.path.splitext(name)[0] + ".mp3")
-
-            if opts.no_mp3 and ext == ".flac":
-                tagset = self._tags_for(src, name)
-                self._apply_flac(src, tagset, ffmpeg_path)
-                if opts.write_lrc:
-                    self._write_lrc(src, tagset)
-                tally.add("ok")
-                self.on_progress(Progress("转码", tally.done, total, name))
-                self.on_file({"event": "transcode-skip", "input": src, "reason": "no-mp3"})
-                return
-
-            keep_source = False if opts.no_mp3 else opts.keep_flac
-
-            if os.path.exists(mp3_path) and not opts.force:
-                tally.add("skip")
-                if not keep_source:
-                    _force_remove(src)
-                self.on_progress(Progress("转码", tally.done, total, name))
-                self.on_file({"event": "transcode-skip", "input": src, "output": mp3_path})
-                return
-
-            tagset = self._tags_for(src, name)
-            ok, message = audio.transcode_to_mp3(src, mp3_path, ffmpeg_path, opts.bitrate,
-                                                metadata=tagset["tags"], cover=tagset["cover"])
-            if ok:
-                tally.add("ok")
-                if tagset["lyrics"]:
-                    try:
-                        id3.add_lyrics(mp3_path, meta_mod.lrc_to_text(tagset["lyrics"]))
-                    except (id3.ID3Error, OSError) as exc:
-                        self.log("写歌词失败：%s — %s" % (os.path.basename(mp3_path), exc), "warning")
-                if opts.write_lrc:
-                    self._write_lrc(mp3_path, tagset)
-                if keep_source and ext == ".flac":
-                    self._apply_flac(src, tagset, ffmpeg_path)
-                if not keep_source:
-                    _force_remove(src)
-                note = ""
-                if opts.verify_output:
-                    check = verify.verify_file(mp3_path)
-                    note = "，校验 %s" % ("通过" if check.get("ok") else "未通过")
-                    if not check.get("ok"):
-                        self.result.errors.append(
-                            FileError(src, "verify", "bad-mp3", str(check.get("detail"))))
-                self.log("转码成功：%s%s" % (os.path.basename(mp3_path), note))
-                self.on_file({"event": "transcode-ok", "input": src, "output": mp3_path})
-            else:
-                tally.add("fail")
-                self.result.errors.append(FileError(src, "transcode", "ffmpeg", message))
-                self.log("转码失败：%s — %s" % (name, message), "error")
-                self.on_file({"event": "transcode-fail", "input": src,
-                              "reason": "ffmpeg", "message": message})
-
-            self.on_progress(Progress("转码", tally.done, total, name))
-
-        if opts.jobs > 1 and total > 1:
-            with ThreadPoolExecutor(max_workers=opts.jobs) as pool:
-                list(pool.map(handle, jobs))
-        else:
-            for item in jobs:
-                handle(item)
-
+        self._completed = 0
+        self._last_total = 0
+        self._index = ExportIndex(opts, self.log)
+        try:
+            destinations = self._index.plan(files)
+            # 临时文件和正式输出在同一个卷。只清理本次任务自己的文件。
+            with tempfile.TemporaryDirectory(prefix=".tunefree-", dir=opts.flac_dir) as originals, \
+                 tempfile.TemporaryDirectory(prefix=".tunefree-", dir=opts.mp3_dir) as encoded, \
+                 ThreadPoolExecutor(max_workers=opts.jobs) as pool:
+                self._pipeline(files, destinations, originals, encoded, pool)
+        finally:
+            self._index.close()
+            result.finished_at = time.time()
+        result.cancelled = self._cancel
+        if self._cancel:
+            self.log("已中断", "warning")
         if self._meta is not None:
             self.log("标签：%d 首联网补全，%d 首只用本地标签" % (self._online_hits, self._online_misses))
+        return result
 
-        result.mp3_ok = tally.ok
-        result.mp3_failed = tally.fail
-        result.mp3_skipped = tally.skip
-        self.log("转码阶段完成：成功 %d，失败 %d，跳过 %d"
-                 % (result.mp3_ok, result.mp3_failed, result.mp3_skipped))
+    def _pipeline(self, files, destinations, originals, encoded, pool):
+        pending = set()
+        maximum = min(self.options.jobs, len(files))
+        limit = maximum
+        next_check = time.monotonic() + 5
+        for i, src in enumerate(files, 1):
+            # 至多 jobs 个正在转码的文件，另允许一个正在解密或等待的文件。
+            if self._cancel:
+                break
+            target = destinations[src]
+            self.on_file({"event": "decrypt-start", "input": src})
+            try:
+                work = self._prepare(target, originals, encoded)
+            except Exception as exc:
+                reason = getattr(exc, "reason", "unexpected")
+                self.result.decrypt_failed += 1
+                self._error(src, "decrypt", reason, str(exc))
+                work = None
+            self.on_progress(Progress("解密", i, len(files), os.path.basename(src)))
+            if work is None:
+                continue
+            if maximum > 1 and time.monotonic() >= next_check:
+                updated = _worker_limit(limit, maximum)
+                if updated != limit:
+                    self.log("根据系统负载调整并行转码数：%d → %d" % (limit, updated))
+                    limit = updated
+                next_check = time.monotonic() + 5
+            while len(pending) >= limit and not self._cancel:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    future.result()
+            if self._cancel:
+                break
+            pending.add(pool.submit(self._finish_one, work, encoded))
+        for future in pending:
+            future.result()
+        # 最后一首可能在前面所有转码结束后才解密失败，此时修正转码总数。
+        if not self._cancel and self._completed and self._completed != self._last_total:
+            self.on_progress(Progress("转码", self._completed, self._completed))
+
+    def _error(self, path, stage, reason, message):
+        with self._count_lock:
+            self.result.errors.append(FileError(path, stage, reason, message))
+        self.log("%s失败：%s — %s" % ("解密" if stage == "decrypt" else "转码",
+                                     os.path.basename(path), message), "error")
+        self.on_file({"event": stage + "-fail", "input": path,
+                      "reason": reason, "message": message})
+
+    def _prepare(self, target, originals, encoded):
+        opts = self.options
+        src = target.source
+        dst = target.original
+        name = os.path.basename(dst)
+        original_sig, mp3_sig = self._index.signatures(target)
+        mp3_ready = target.encode and self._index.reusable(target.mp3, src, mp3_sig)
+        if mp3_ready and not target.keep:
+            # 不读取密钥，也不触碰上次用户选择保留的 FLAC/OGG。
+            self.result.decrypt_skipped += 1
+            self.on_file({"event": "decrypt-skip", "input": src, "output": dst})
+            return _Prepared(target, dst, False, True, original_sig, mp3_sig)
+
+        hints = (None, None)
+        existing = self._index.reusable(dst, src, original_sig)
+        if existing:
+            path = dst
+            self.result.decrypt_skipped += 1
+            if opts.online_tags and target.encode and not mp3_ready:
+                try:
+                    found = decrypt.probe(src)
+                    hints = (found.get("song_id"), found.get("mid"))
+                except Exception:
+                    pass
+            self.on_file({"event": "decrypt-skip", "input": src, "output": dst})
+        else:
+            if target.direct:
+                path = os.path.join(encoded, name)
+            else:
+                path = os.path.join(originals, str(self.result.decrypted) + os.path.splitext(name)[1])
+            info = decrypt.decrypt_file(src, path, ekey=opts.ekey, overwrite=True,
+                                        auto_ekey=opts.auto_ekey, authst=opts.authst, uin=opts.uin)
+            if opts.verify_output or target.direct:
+                check = verify.verify_file(path, check_crc=opts.verify_output)
+                if not check["ok"] or check["container"] != info["format"]:
+                    os.unlink(path)
+                    raise decrypt.DecryptError(check.get("detail") or "音频格式不符", "bad-container")
+            self.result.decrypted += 1
+            hints = (info.get("song_id"), info.get("mid"))
+            info["output"] = dst
+            self.log("解密成功：%s → %s" % (os.path.basename(src), name))
+            self.on_file({"event": "decrypt-ok", "input": src, "output": dst, "info": info})
+        return _Prepared(target, path, not existing, mp3_ready, original_sig, mp3_sig, hints)
+
+    def _finish_one(self, work, encoded):
+        target = work.target
+        dst = target.original
+        self.on_file({"event": "transcode-start", "input": dst})
+        try:
+            status = self._export(work, encoded)
+        except Exception as exc:
+            status = "fail"
+            self._error(dst, "transcode", getattr(exc, "reason", "ffmpeg"), str(exc))
+        else:
+            event = {"event": "transcode-ok" if status == "ok" else "transcode-skip",
+                     "input": dst, "output": target.final}
+            if status == "lossless":
+                event["reason"] = "no-mp3"
+            self.on_file(event)
+        finally:
+            if work.generated and os.path.exists(work.path):
+                os.unlink(work.path)
+        with self._count_lock:
+            if status == "ok":
+                self.result.mp3_ok += 1
+            elif status == "skip" and (target.encode or target.direct):
+                self.result.mp3_skipped += 1
+            elif status == "fail":
+                self.result.mp3_failed += 1
+            self._completed += 1
+            self._last_total = self.result.files_found - self.result.decrypt_failed
+            self.on_progress(Progress("转码", self._completed, self._last_total, os.path.basename(dst)))
+
+    def _export(self, work, encoded):
+        target, path = work.target, work.path
+        opts = self.options
+        dst = target.original
+        if target.direct:
+            # QMC0 / QMC3 本身就是 MP3，无需二次有损编码。
+            if not work.generated:
+                return "skip"
+            self._index.publish(path, dst, target.source, work.original_signature)
+            return "ok"
+
+        make_mp3 = target.encode and not work.mp3_ready
+        if not make_mp3 and not work.generated:
+            return "skip"
+        tagset = self._tags_for(work)
+        if target.keep and work.generated:
+            if dst.lower().endswith(".flac"):
+                self._apply_flac(path, tagset, self._ffmpeg)
+                check = verify.verify_file(path)
+                if not check["ok"]:
+                    raise decrypt.DecryptError(check["detail"], "bad-container")
+            self._index.publish(path, dst, target.source, work.original_signature)
+            path = dst
+            if opts.write_lrc and not target.encode:
+                self._write_lrc(dst, tagset)
+        if not make_mp3:
+            return "skip" if work.mp3_ready else "lossless"
+
+        if not self._ffmpeg:
+            raise audio.FFmpegMissing("没有找到 ffmpeg，无法生成 MP3")
+        mp3 = target.mp3
+        tmp = os.path.join(encoded, os.path.basename(mp3))
+        try:
+            ok, message = audio.transcode_to_mp3(path, tmp, self._ffmpeg, opts.bitrate,
+                                                 metadata=tagset["tags"], cover=tagset["cover"])
+            if not ok:
+                raise RuntimeError(message)
+            if tagset["lyrics"]:
+                try:
+                    id3.add_lyrics(tmp, meta_mod.lrc_to_text(tagset["lyrics"]))
+                except (id3.ID3Error, OSError) as exc:
+                    self.log("写歌词失败：%s — %s" % (os.path.basename(mp3), exc), "warning")
+            check = verify.verify_file(tmp)
+            if not check["ok"] or check["container"] != "mp3":
+                raise decrypt.DecryptError(check["detail"] or "MP3 校验失败", "bad-mp3")
+            self._index.publish(tmp, mp3, target.source, work.mp3_signature)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        if opts.write_lrc:
+            self._write_lrc(mp3, tagset)
+        self.log("转码成功：%s" % os.path.basename(mp3))
+        return "ok"
 
     # ------------------------------------------------------------ 标签 ----
-    def _tags_for(self, src, name):
+    def _tags_for(self, work):
         """算出这首歌最终要写的标签：联网结果（对得上才用）> 源文件标签 > 文件名。"""
         opts = self.options
-        source = tags_mod.read_source(src)
+        name = os.path.basename(work.target.source)
+        source = tags_mod.read_source(work.path)
         base = dict(source.tags)
         if opts.tag_from_filename:
             base = audio.merge_tags(base, name)
@@ -438,7 +463,7 @@ class Job(object):
         found = None
         cover = None
         if self._meta is not None and self._meta.available:
-            song_id, mid = self._hints.get(src, (None, None))
+            song_id, mid = work.hints
             hints = meta_mod.Hints(song_id=song_id, song_mid=mid, title=base.get("title"),
                                    artist=base.get("artist"), duration=source.duration)
             try:
@@ -460,7 +485,7 @@ class Job(object):
             except Exception:
                 cover = None
         tagset = {"tags": final, "cover": cover, "lyrics": lyrics, "online": found is not None}
-        event = {"event": "tags", "input": src, "online": found is not None,
+        event = {"event": "tags", "input": work.target.original, "online": found is not None,
                  "title": final.get("title", ""), "artist": final.get("artist", ""),
                  "album": final.get("album", ""), "year": final.get("date", "")[:4],
                  "cover": cover or "", "lyrics": bool(lyrics)}
@@ -473,7 +498,8 @@ class Job(object):
 
 
     def _apply_flac(self, path, tagset, ffmpeg_path):
-        if not path.lower().endswith(".flac") or not ffmpeg_path:
+        if not ffmpeg_path:
+            self.log("未找到 ffmpeg，保留 FLAC 原有标签", "warning")
             return
         ok, message = audio.retag_flac(path, ffmpeg_path, tagset["tags"], tagset["cover"], tagset["lyrics"])
         if not ok:
@@ -490,42 +516,6 @@ class Job(object):
                 fh.write(lyrics.rstrip() + "\n")
         except OSError as exc:
             self.log("写 .lrc 失败：%s" % exc, "warning")
-
-
-def _unique_path(folder, stem, ext, used, src):
-    """输出目录是平铺的：不同子目录里同名的歌会撞车，这里加序号区分。"""
-    candidate = os.path.join(folder, "%s.%s" % (stem, ext))
-    if used.get(candidate, src) == src:
-        used[candidate] = src
-        return candidate, False
-    index = 2
-    while True:
-        candidate = os.path.join(folder, "%s (%d).%s" % (stem, index, ext))
-        if candidate not in used or used[candidate] == src:
-            used[candidate] = src
-            return candidate, True
-        index += 1
-
-
-class _Tally(object):
-    """转码阶段的线程安全计数器（functools 的并发回调会撞线程）。"""
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self.ok = 0
-        self.fail = 0
-        self.skip = 0
-        self.done = 0
-
-    def add(self, kind):
-        with self._lock:
-            self.done += 1
-            if kind == "ok":
-                self.ok += 1
-            elif kind == "fail":
-                self.fail += 1
-            else:
-                self.skip += 1
 
 
 def run(options, on_log=None, on_progress=None, on_file=None):

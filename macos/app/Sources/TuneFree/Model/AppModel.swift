@@ -106,14 +106,18 @@ final class AppModel {
     private var homePreviewProcess: BackendProcess?
     var inputTitle = ""
     private var loadID = UUID()
-    private var activePaths: Set<String> = []
+    @ObservationIgnored private var sourceIndex: [String: Int] = [:]
+    @ObservationIgnored private var outputIndex: [String: Int] = [:]
+    private var activeIndices: Set<Int> = []
+    private var preparedCount = 0
     private var runManifest: URL?
     private var previewManifest: URL?
     var retrying = false
     var outputURL: URL
 
     // 列表
-    var tracks: [Track] = []
+    private(set) var tracks: [Track] = []
+    private(set) var firstCoverPath: String?
     var phase: Phase = .idle
 
     // 选项（持久化）
@@ -141,7 +145,6 @@ final class AppModel {
     var writeLrc: Bool { didSet { save() } }
 
     // 运行状态
-    var stage: String = ""          // 解密 / 转码
     var stageDone = 0
     var stageTotal = 0
     var currentFile = ""
@@ -324,25 +327,36 @@ final class AppModel {
 
     // MARK: - 统计
 
-    var totalSize: Int64 { tracks.reduce(0) { $0 + $1.size } }
-    var losslessCount: Int { tracks.filter(\.isLossless).count }
-    var doneCount: Int { tracks.filter { $0.status == .done || $0.status == .skipped }.count }
-    var failedCount: Int { tracks.filter(\.status.isFailure).count }
-    var needsLoginCount: Int { tracks.filter(\.needsLogin).count }
-    var onlineTaggedCount: Int { tracks.filter(\.onlineTagged).count }
+    private(set) var totalSize: Int64 = 0
+    private(set) var losslessCount = 0
+    private(set) var failedCount = 0
+    private(set) var needsLoginCount = 0
+    var onlineTaggedCount: Int { tracks.lazy.filter(\.onlineTagged).count }
+
+    private func replaceTracks(_ batch: [Track]) {
+        sourceIndex.removeAll()
+        outputIndex.removeAll()
+        activeIndices.removeAll()
+        tracks = batch
+        firstCoverPath = nil
+        totalSize = batch.reduce(0) { $0 + $1.size }
+        losslessCount = batch.lazy.filter(\.isLossless).count
+        failedCount = 0
+        needsLoginCount = 0
+    }
 
     var isBusy: Bool { phase == .running || phase == .scanning }
 
-    /// 正在处理的那首（后端的 progress 事件报的是刚做完的那首，界面以列表状态为准）
+    // 同时处理的歌曲最多只有并发数 + 1，按导入顺序选中第一首。
+    var activeIndex: Int? { activeIndices.min() }
     var activeFileName: String {
-        tracks.first(where: { $0.status.isActive })?.fileName ?? currentFile
+        activeIndex.map { tracks[$0].fileName } ?? currentFile
     }
 
-    /// 整体进度：解密占 35%，转码占 65%
+    // 两阶段并行，按每首已完成的工作计进度。解密失败也结算这一首。
     var overallProgress: Double {
         guard stageTotal > 0 else { return phase == .finished ? 1 : 0 }
-        let p = Double(stageDone) / Double(stageTotal)
-        return stage == "转码" ? 0.35 + 0.65 * p : 0.35 * p
+        return min(1, (0.35 * Double(preparedCount) + 0.65 * Double(stageDone)) / Double(stageTotal))
     }
 
     /// Homepage decoration only: never changes the selected batch or starts conversion.
@@ -359,10 +373,8 @@ final class AppModel {
                 guard let self, event["event"] as? String == "home-cover",
                       let path = event["input"] as? String,
                       let cover = event["cover"] as? String,
-                      FileManager.default.fileExists(atPath: cover),
                       self.pendingHomeCovers.count < 3,
-                      !self.pendingHomeCovers.contains(where: { $0.coverPath == cover }),
-                      CoverCache.image(cover, side: 360) != nil else { return }
+                      !self.pendingHomeCovers.contains(where: { $0.coverPath == cover }) else { return }
                 var track = Track(path: path, size: 0)
                 track.metaTitle = event["title"] as? String
                 track.metaArtist = event["artist"] as? String
@@ -370,15 +382,23 @@ final class AppModel {
                 self.pendingHomeCovers.append(track)
             }, onExit: { [weak self] _ in
                 guard let self else { return }
-                self.homePreviewProcess = nil
-                // Publish a complete, decoded batch; retain current art if probing fails.
-                if self.phase == .idle, !self.pendingHomeCovers.isEmpty {
-                    let oldPaths = Set(self.homeCovers.compactMap(\.coverPath))
-                    let fresh = self.pendingHomeCovers.filter { !oldPaths.contains($0.coverPath ?? "") }
-                    let candidates = fresh + self.pendingHomeCovers.filter { oldPaths.contains($0.coverPath ?? "") }
-                    self.homeCovers = Array(candidates.prefix(3))
-                }
+                let candidates = self.pendingHomeCovers
                 self.pendingHomeCovers = []
+                Task { @MainActor in
+                    defer { self.homePreviewProcess = nil }
+                    var valid: [Track] = []
+                    for track in candidates {
+                        guard self.phase == .idle else { return }
+                        if let cover = track.coverPath,
+                           await CoverCache.shared.thumbnail(cover, pixels: 640) != nil {
+                            valid.append(track)
+                        }
+                    }
+                    guard self.phase == .idle, !valid.isEmpty else { return }
+                    let oldPaths = Set(self.homeCovers.compactMap(\.coverPath))
+                    let fresh = valid.filter { !oldPaths.contains($0.coverPath ?? "") }
+                    self.homeCovers = fresh + valid.filter { oldPaths.contains($0.coverPath ?? "") }
+                }
             })
         } catch { homePreviewProcess = nil }
     }
@@ -421,7 +441,7 @@ final class AppModel {
         loadID = UUID()
         inputURL = nil
         inputTitle = ""
-        tracks = []
+        replaceTracks([])
         summary = nil
         phase = .idle
     }
@@ -439,14 +459,14 @@ final class AppModel {
         lastError = nil
         retrying = false
         phase = .scanning
-        tracks = []
+        replaceTracks([])
         DispatchQueue.global(qos: .userInitiated).async {
             var seen = Set<String>()
             let found = urls.flatMap(Self.scan).filter { seen.insert($0.path).inserted }
                 .sorted { $0.path < $1.path }
             DispatchQueue.main.async {
                 guard self.loadID == token else { return }
-                self.tracks = found
+                self.replaceTracks(found)
                 if found.isEmpty {
                     self.phase = .ready
                 } else {
@@ -461,18 +481,29 @@ final class AppModel {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: root.path, isDirectory: &isDir) else { return [] }
-        let candidates: [URL]
-        if isDir.boolValue {
-            candidates = (fm.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
-                                       options: [.skipsHiddenFiles])?.allObjects as? [URL]) ?? []
-        } else { candidates = [root] }
-        return candidates.compactMap { url in
-            let url = url.resolvingSymlinksInPath()
+        var found: [Track] = []
+        func appendFile(_ candidate: URL) {
+            let url = candidate.resolvingSymlinksInPath()
             guard Track.supportedExtensions.contains(url.pathExtension.lowercased()),
                   let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-                  values.isRegularFile == true else { return nil }
-            return Track(path: url.path, size: Int64(values.fileSize ?? 0))
+                  values.isRegularFile == true else { return }
+            found.append(Track(path: url.path, size: Int64(values.fileSize ?? 0)))
         }
+        if isDir.boolValue {
+            if let entries = fm.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+                                           options: [.skipsHiddenFiles]) {
+                for case let url as URL in entries { appendFile(url) }
+            }
+        } else {
+            appendFile(root)
+        }
+        return found
+    }
+
+    // 只预读下一小组已下载的封面，快速滑过时由视图取消。
+    func upcomingCovers(after path: String) -> [String] {
+        guard let i = sourceIndex[path], i.isMultiple(of: 6) else { return [] }
+        return tracks.dropFirst(i + 6).prefix(6).compactMap(\.coverPath)
     }
 
     private func manifest(for paths: [String]) throws -> URL {
@@ -493,6 +524,7 @@ final class AppModel {
         let token = loadID
         var index: [String: Int] = [:]
         for (i, t) in tracks.enumerated() { index[t.path] = i }
+        sourceIndex = index
         var probed = 0
         previewProcess?.terminate()
         do {
@@ -515,17 +547,22 @@ final class AppModel {
                         self.tracks[i].album = str("album") ?? self.tracks[i].album
                         self.tracks[i].year = str("year") ?? self.tracks[i].year
                         self.tracks[i].coverPath = str("cover") ?? self.tracks[i].coverPath
+                        if self.firstCoverPath == nil { self.firstCoverPath = self.tracks[i].coverPath }
                         return
                     }
                     guard ev["event"] as? String == "info",
                           let info = ev["info"] as? [String: Any],
                           let path = info["path"] as? String,
                           let i = index[path] else { return }
+                    let wasLossless = self.tracks[i].isLossless
+                    let neededLogin = self.tracks[i].needsLogin
                     self.tracks[i].kind = info["kind"] as? String ?? ""
                     self.tracks[i].format = info["format"] as? String ?? ""
                     if let auto = info["ekey_auto"] as? [String: Any] {
                         self.tracks[i].needsLogin = !(auto["available"] as? Bool ?? false)
                     }
+                    if self.tracks[i].isLossless != wasLossless { self.losslessCount += wasLossless ? -1 : 1 }
+                    if self.tracks[i].needsLogin != neededLogin { self.needsLoginCount += neededLogin ? -1 : 1 }
                     // 结构探查完就能开始转换，不等封面
                     probed += 1
                     if probed >= self.tracks.count, self.phase == .scanning { self.phase = .ready }
@@ -559,8 +596,12 @@ final class AppModel {
         loadID = UUID() // Ignore any queued preview callbacks after conversion starts.
         runManifest = list
         retrying = onlyFailed
-        activePaths = Set(selected)
-        for i in tracks.indices where activePaths.contains(tracks[i].path) {
+        sourceIndex.removeAll(keepingCapacity: true)
+        outputIndex.removeAll(keepingCapacity: true)
+        activeIndices.removeAll()
+        failedCount = 0
+        for i in tracks.indices where !onlyFailed || tracks[i].status.isFailure {
+            sourceIndex[tracks[i].path] = i
             tracks[i].status = .pending
             tracks[i].decryptedPath = nil
             tracks[i].outputPath = nil
@@ -569,7 +610,7 @@ final class AppModel {
         }
         summary = nil
         logs = []
-        stage = "解密"
+        preparedCount = 0
         stageDone = 0
         stageTotal = selected.count
         currentFile = ""
@@ -588,8 +629,6 @@ final class AppModel {
         if force || onlyFailed { args.append("--force") }
         if !onlineTags { args.append("--no-online-tags") }
         if writeLrc { args.append("--lrc") }
-
-        markActive(stage: "解密", file: tracks.first?.fileName ?? "")
 
         do {
             process = try BackendProcess(
@@ -622,66 +661,52 @@ final class AppModel {
         if logs.count > 2000 { logs.removeFirst(logs.count - 2000) }
     }
 
-    private func indexForSource(_ path: String) -> Int? {
-        tracks.firstIndex { $0.path == path }
-    }
-
-    private func indexForDecrypted(_ path: String) -> Int? {
-        if let i = tracks.firstIndex(where: { $0.decryptedPath == path }) { return i }
-        // 跳过的旧产物：用文件名主干对号
-        let stem = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
-        return tracks.firstIndex {
-            activePaths.contains($0.path) && URL(fileURLWithPath: $0.path).deletingPathExtension().lastPathComponent == stem
-        }
-    }
-
-    private func markActive(stage: String, file: String) {
-        let target: TrackStatus = stage == "转码" ? .transcoding : .decrypting
-        let from: TrackStatus = stage == "转码" ? .decrypted : .pending
-        // 已在进行中的同阶段条目以外，按「下一个待处理」点亮
-        if tracks.contains(where: { activePaths.contains($0.path) && $0.status == target }) { return }
-        if let i = tracks.firstIndex(where: { activePaths.contains($0.path) && $0.status == from }) {
-            tracks[i].status = target
-        }
-        _ = file
+    private func complete(_ index: Int, _ status: TrackStatus) {
+        activeIndices.remove(index)
+        tracks[index].status = status
+        stageDone += 1
+        if status.isFailure { failedCount += 1 }
     }
 
     private func handle(_ ev: [String: Any]) {
         guard let type = ev["event"] as? String else { return }
+        let path = ev["input"] as? String ?? ""
         switch type {
         case "log":
             appendLog(ev["level"] as? String ?? "info", ev["message"] as? String ?? "")
         case "progress":
-            let newStage = ev["phase"] as? String ?? stage
-            if newStage != stage {
-                stage = newStage
-            }
-            stageDone = ev["done"] as? Int ?? stageDone
-            stageTotal = ev["total"] as? Int ?? stageTotal
             currentFile = ev["file"] as? String ?? currentFile
-            if stageDone < stageTotal { markActive(stage: stage, file: currentFile) }
+        case "decrypt-start":
+            if let i = sourceIndex[path] {
+                tracks[i].status = .decrypting
+                activeIndices.insert(i)
+            }
         case "decrypt-ok", "decrypt-skip":
-            if let src = ev["input"] as? String, let i = indexForSource(src) {
-                tracks[i].decryptedPath = ev["output"] as? String
-                tracks[i].outputPath = ev["output"] as? String
+            if let i = sourceIndex[path], let out = ev["output"] as? String {
+                outputIndex[out] = i
+                tracks[i].decryptedPath = out
                 tracks[i].status = .decrypted
+                activeIndices.remove(i)
+                preparedCount += 1
             }
-            markActive(stage: "解密", file: "")
         case "decrypt-fail":
-            if let src = ev["input"] as? String, let i = indexForSource(src) {
-                tracks[i].status = .failed(ev["message"] as? String ?? "解密失败")
+            if let i = sourceIndex[path] {
+                preparedCount += 1
+                complete(i, .failed(ev["message"] as? String ?? "解密失败"))
             }
-            markActive(stage: "解密", file: "")
+        case "transcode-start":
+            if let i = outputIndex[path] {
+                tracks[i].status = .transcoding
+                activeIndices.insert(i)
+            }
         case "transcode-ok", "transcode-skip":
-            if let src = ev["input"] as? String, let i = indexForDecrypted(src) {
-                if let out = ev["output"] as? String { tracks[i].outputPath = out }
+            if let i = outputIndex[path] {
+                tracks[i].outputPath = (ev["output"] as? String) ?? path
                 let alreadyThere = type == "transcode-skip" && ev["reason"] as? String != "no-mp3"
-                tracks[i].status = alreadyThere ? .skipped : .done
+                complete(i, alreadyThere ? .skipped : .done)
             }
-            stage = "转码"
-            markActive(stage: "转码", file: "")
         case "tags":
-            if let src = ev["input"] as? String, let i = indexForDecrypted(src) {
+            if let i = outputIndex[path] {
                 func str(_ key: String) -> String? {
                     let v = ev[key] as? String ?? ""
                     return v.isEmpty ? nil : v
@@ -691,13 +716,13 @@ final class AppModel {
                 tracks[i].album = str("album") ?? tracks[i].album
                 tracks[i].year = str("year") ?? tracks[i].year
                 tracks[i].coverPath = str("cover") ?? tracks[i].coverPath
+                if firstCoverPath == nil { firstCoverPath = tracks[i].coverPath }
                 tracks[i].onlineTagged = ev["online"] as? Bool ?? false
             }
         case "transcode-fail":
-            if let src = ev["input"] as? String, let i = indexForDecrypted(src) {
-                tracks[i].status = .failed(ev["message"] as? String ?? "转码失败")
+            if let i = outputIndex[path] {
+                complete(i, .failed(ev["message"] as? String ?? "转码失败"))
             }
-            markActive(stage: "转码", file: "")
         case "result":
             guard let r = ev["result"] as? [String: Any] else { return }
             var s = RunSummary()
@@ -715,9 +740,9 @@ final class AppModel {
                 let msg = e["message"] as? String ?? ""
                 s.errors.append((path, e["stage"] as? String ?? "", e["reason"] as? String ?? "", msg))
                 // 兼容旧后端：没有 *-fail 事件时，用结果里的错误补标记
-                if let i = indexForSource(path) ?? indexForDecrypted(path), !tracks[i].status.isFailure,
+                if let i = sourceIndex[path] ?? outputIndex[path], !tracks[i].status.isFailure,
                    e["stage"] as? String != "verify" {
-                    tracks[i].status = .failed(msg)
+                    complete(i, .failed(msg))
                 }
             }
             summary = s
@@ -735,18 +760,15 @@ final class AppModel {
         // 先在本地算好，再一次性写回：在 withAnimation 里改 phase 会先同步冲刷前面的改动，
         // 偶发导致主界面收不到 phase 的变化（进度条卡住、结果卡片不出现）
         var updated = tracks
-        for i in updated.indices where activePaths.contains(updated[i].path) {
+        for i in sourceIndex.values {
             switch updated[i].status {
-            case .decrypting: updated[i].status = .pending
-            case .transcoding: updated[i].status = .decrypted
+            case .decrypting, .transcoding, .decrypted: updated[i].status = .pending
             default: break
             }
-            // 只要无损：解密完就算完成
-            if outputMode == .lossless, updated[i].status == .decrypted { updated[i].status = .done }
         }
         var s = summary ?? {
             var s = RunSummary()
-            s.found = activePaths.count
+            s.found = sourceIndex.count
             s.elapsed = Date().timeIntervalSince(startedAt ?? Date())
             if code != 0 && code != 130 {
                 s.errors.append(("", "backend", "exit", "后端异常退出（退出码 \(code)），详见日志"))
@@ -757,7 +779,11 @@ final class AppModel {
 
         tracks = updated
         summary = s
-        stageDone = stageTotal
+        activeIndices.removeAll()
+        if !s.cancelled {
+            stageDone = stageTotal
+            preparedCount = stageTotal
+        }
         cancelling = false
         phase = .finished   // 动画由 ContentView 的 .animation(value: phase) 负责
 
@@ -775,7 +801,10 @@ final class AppModel {
     func revealOutput() {
         let fm = FileManager.default
         let target: URL
-        if outputMode == .lossless, fm.fileExists(atPath: flacFolder.path) {
+        if outputMode == .lossless, let summary, summary.mp3OK + summary.mp3Skipped > 0 {
+            target = summary.decrypted + summary.decryptSkipped > summary.mp3OK + summary.mp3Skipped
+                ? outputURL : mp3Folder
+        } else if outputMode == .lossless, fm.fileExists(atPath: flacFolder.path) {
             target = flacFolder
         } else if fm.fileExists(atPath: mp3Folder.path) {
             target = mp3Folder

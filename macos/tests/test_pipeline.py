@@ -10,6 +10,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import threading
+from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -42,6 +45,21 @@ class OfflineClient(object):
 
     def cover(self, album_mid):
         return None
+
+
+class WorkerLimitTest(unittest.TestCase):
+    def test_backoff_and_gradual_recovery(self):
+        with patch.object(job, "_memory_pressure", return_value=1) as pressure, \
+             patch.object(os, "cpu_count", return_value=8), \
+             patch.object(os, "getloadavg", return_value=(15, 0, 0)) as load:
+            self.assertEqual(job._worker_limit(6, 6), 3)
+            load.return_value = (3, 0, 0)
+            self.assertEqual(job._worker_limit(3, 6), 4)
+            self.assertEqual(job._worker_limit(6, 6), 6)
+            pressure.return_value = 2
+            self.assertEqual(job._worker_limit(6, 6), 3)
+            pressure.return_value = 4
+            self.assertEqual(job._worker_limit(3, 6), 1)
 
 
 @unittest.skipIf(FFMPEG is None, "本机没有 ffmpeg")
@@ -151,6 +169,7 @@ class PipelineTest(unittest.TestCase):
         opts = Options(input_dir=self.in_dir, no_mp3=True)
         result = job.run(opts)
         self.assertEqual(result.decrypted, 1)
+        self.assertEqual((result.mp3_ok, result.mp3_skipped), (0, 0))
         self.assertTrue(os.path.exists(os.path.join(opts.flac_dir, "c.flac")))
         self.assertFalse(os.path.exists(os.path.join(opts.mp3_dir, "c.mp3")))
 
@@ -199,6 +218,158 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(result.mp3_ok, 4)
         for i in range(4):
             self.assertTrue(verify.verify_file(os.path.join(opts.mp3_dir, "p%d.mp3" % i))["ok"])
+
+    def test_mp3_only_never_removes_retained_flac(self):
+        self._encrypt_into("keep.mflac")
+        opts = Options(input_dir=self.in_dir, keep_flac=True)
+        job.run(opts)
+        flac = Path(opts.flac_dir, "keep.flac")
+        before = flac.read_bytes(), flac.stat().st_mtime_ns
+        opts.keep_flac = False
+        self.assertEqual(job.run(opts).mp3_skipped, 1)
+        Path(opts.mp3_dir, "keep.mp3").unlink()
+        self.assertEqual(job.run(opts).mp3_ok, 1)
+        opts.force = True
+        self.assertEqual(job.run(opts).mp3_ok, 1)
+        self.assertEqual((flac.read_bytes(), flac.stat().st_mtime_ns), before)
+
+    def test_incremental_skips_decrypt_and_detects_changes(self):
+        src = self._encrypt_into("repeat.mflac")
+        opts = Options(input_dir=self.in_dir)
+        self.assertEqual(job.run(opts).mp3_ok, 1)
+        with patch.object(job.decrypt, "decrypt_file", side_effect=AssertionError("unexpected decrypt")) as decrypt:
+            result = job.run(opts)
+            self.assertEqual((result.decrypt_skipped, result.mp3_skipped), (1, 1))
+            decrypt.assert_not_called()
+        opts.bitrate = "320k"
+        self.assertEqual(job.run(opts).mp3_ok, 1)
+        stamp = os.stat(src).st_mtime_ns + 1000000000
+        os.utime(src, ns=(stamp, stamp))
+        self.assertEqual(job.run(opts).mp3_ok, 1)
+
+    def test_invalid_legacy_outputs_rebuilt_without_index(self):
+        self._encrypt_into("broken.mflac")
+        opts = Options(input_dir=self.in_dir, keep_flac=True, verify_output=True)
+        for folder, ext in ((opts.flac_dir, "flac"), (opts.mp3_dir, "mp3")):
+            os.makedirs(folder)
+            Path(folder, "broken." + ext).write_bytes(b"")
+        result = job.run(opts)
+        self.assertEqual((result.decrypted, result.mp3_ok), (1, 1))
+        self.assertTrue(verify.verify_file(os.path.join(opts.mp3_dir, "broken.mp3"))["ok"])
+
+    def test_force_failure_preserves_previous_mp3(self):
+        self._encrypt_into("safe.mflac")
+        opts = Options(input_dir=self.in_dir)
+        job.run(opts)
+        mp3 = Path(opts.mp3_dir, "safe.mp3")
+        old = mp3.read_bytes()
+        opts.force = True
+        def interrupted(src, dst, *args, **kwargs):
+            Path(dst).write_bytes(b"partial")
+            return False, "interrupted"
+        with patch.object(audio, "transcode_to_mp3", side_effect=interrupted):
+            result = job.run(opts)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.mp3_failed, 1)
+        self.assertEqual(mp3.read_bytes(), old)
+        self.assertEqual(list(mp3.parent.iterdir()), [mp3])
+
+    def test_different_containers_share_stem_namespace(self):
+        self._encrypt_into("same.mflac")
+        ogg = Path(self.root, "other.ogg")
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i",
+                        "sine=frequency=880:duration=1", "-c:a", "vorbis", "-strict", "-2",
+                        "-ac", "2", str(ogg)], check=True)
+        self._encrypt_into("same.mgg", ogg.read_bytes())
+        opts = Options(input_dir=self.in_dir, jobs=2, verify_output=True)
+        result = job.run(opts)
+        self.assertEqual(result.mp3_ok, 2, result.to_dict())
+        files = sorted(Path(opts.mp3_dir).glob("*.mp3"))
+        self.assertEqual([p.name for p in files], ["same (2).mp3", "same.mp3"])
+        lengths = []
+        for path in files:
+            raw = subprocess.check_output([FFMPEG, "-v", "error", "-i", str(path),
+                                           "-ac", "1", "-ar", "8000", "-f", "s16le", "-"])
+            lengths.append(round(len(raw) / 16000))
+        self.assertEqual(sorted(lengths), [1, 2])
+        self.assertEqual(job.run(opts).mp3_skipped, 2)
+
+    def test_separate_batches_do_not_reuse_unrelated_mp3(self):
+        a = self._encrypt_into("same.mflac")
+        os.mkdir(os.path.join(self.in_dir, "dir"))
+        b = self._encrypt_into("dir/same.mflac")
+        for path in (a, b):
+            opts = Options(input_dir=self.in_dir, input_files=[path])
+            self.assertEqual(job.run(opts).mp3_ok, 1)
+        self.assertEqual(len(list(Path(opts.mp3_dir).glob("*.mp3"))), 2)
+
+    def test_pipeline_overlaps_and_limits_pending_files(self):
+        for i in range(5):
+            self._encrypt_into("%d.mflac" % i)
+        opts = Options(input_dir=self.in_dir, jobs=1)
+        second = threading.Event()
+        first = threading.Event()
+        observed = []
+        def observe(ev):
+            if ev["event"] == "transcode-start" and not first.is_set():
+                first.set()
+                observed.append(second.wait(3))
+            if ev["event"] == "decrypt-ok" and ev["input"].endswith("1.mflac"):
+                observed.append(first.wait(3))
+                second.set()
+            if ev["event"] == "decrypt-ok":
+                observed.append(len(list(Path(opts.flac_dir).rglob("*.flac"))) <= 2)
+        result = job.run(opts, on_file=observe)
+        self.assertEqual(result.mp3_ok, 5)
+        self.assertTrue(all(observed), observed)
+
+    def test_cancel_during_transcode_cleans_staging_files(self):
+        for i in range(4):
+            self._encrypt_into("%d.mflac" % i)
+        opts = Options(input_dir=self.in_dir, jobs=1)
+        def cancel(ev):
+            if ev["event"] == "transcode-start":
+                task.cancel()
+        task = job.Job(opts, on_file=cancel)
+        result = task.run()
+        self.assertTrue(result.cancelled)
+        self.assertEqual(result.mp3_ok, 1)
+        self.assertEqual(os.listdir(opts.flac_dir), [])
+        self.assertEqual(os.listdir(opts.mp3_dir), ["0.mp3"])
+
+    def test_direct_mp3_does_not_collide_with_staging(self):
+        from tunefree_backend import qmc1
+        payload = subprocess.check_output([FFMPEG, "-v", "error", "-i", self.flac, "-f", "mp3", "-"])
+        Path(self.in_dir, "direct.qmc3").write_bytes(qmc1.Qmc1Cipher().decrypt(payload))
+        self._encrypt_into("1.mflac")
+        opts = Options(input_dir=self.in_dir, jobs=2, verify_output=True)
+        result = job.run(opts)
+        self.assertEqual(result.mp3_ok, 2, result.to_dict())
+        self.assertEqual(Path(opts.mp3_dir, "direct.mp3").read_bytes(), payload)
+        self.assertTrue(verify.verify_file(os.path.join(opts.mp3_dir, "1.mp3"))["ok"])
+
+    def test_corrupt_index_falls_back_to_file_checks(self):
+        self._encrypt_into("song.mflac")
+        opts = Options(input_dir=self.in_dir)
+        self.assertEqual(job.run(opts).mp3_ok, 1)
+        Path(opts.output_root, ".tunefree.sqlite3").write_bytes(b"corrupt" * 100)
+        logs = []
+        result = job.run(opts, on_log=lambda level, msg: logs.append(msg))
+        self.assertTrue(any("索引" in text for text in logs))
+        self.assertEqual(result.mp3_skipped, 1)
+
+    def test_bitrate_change_reuses_retained_audio(self):
+        self._encrypt_into("quality.mflac")
+        opts = Options(input_dir=self.in_dir, keep_flac=True, bitrate="128k")
+        self.assertEqual(job.run(opts).mp3_ok, 1)
+        flac = Path(opts.flac_dir, "quality.flac")
+        mp3 = Path(opts.mp3_dir, "quality.mp3")
+        stamp, size = flac.stat().st_mtime_ns, mp3.stat().st_size
+        opts.bitrate = "320k"
+        result = job.run(opts)
+        self.assertEqual((result.decrypt_skipped, result.mp3_ok), (1, 1))
+        self.assertEqual(flac.stat().st_mtime_ns, stamp)
+        self.assertGreater(mp3.stat().st_size, size)
 
     def test_空目录(self):
         result = job.run(Options(input_dir=self.in_dir))

@@ -119,7 +119,7 @@ struct EmptyStateView: View {
         let tracks = model.homeCovers
         Group {
             if index < tracks.count {
-                CoverArt(track: tracks[index])
+                CoverArt(track: tracks[index], pixels: 640)
                     .help([tracks[index].displayTitle, tracks[index].displayArtist].filter { !$0.isEmpty }.joined(separator: " · "))
                     .accessibilityLabel("封面：\(tracks[index].displayTitle)")
             } else {

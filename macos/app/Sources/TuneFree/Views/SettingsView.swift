@@ -262,6 +262,7 @@ struct SettingsSheet: View {
                 try? fm.removeItem(at: item)
             }
             let size = Self.folderSize(url)
+            Task { await CoverCache.shared.clear() }
             DispatchQueue.main.async { cacheSize = size }
         }
     }

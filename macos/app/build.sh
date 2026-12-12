@@ -174,7 +174,7 @@ build_arch() {
   pick_sdk "$ARCH"
   [ -n "${SDKROOT:-}" ] && echo "==> SDK：$SDKROOT"
   echo "==> 编译 SwiftUI 界面（${ARCH}）"
-  ( cd "$HERE" && swift build -c release --arch "$ARCH" 2>&1 | grep -vE "^\[|^Building|^Compiling|^Write" || true )
+  ( cd "$HERE" && swift build -c release --arch "$ARCH" 2>&1 | sed -E '/^\[|^Building|^Compiling|^Write/d' )
   local BIN
   BIN="$(cd "$HERE" && swift build -c release --arch "$ARCH" --show-bin-path)/TuneFree"
   [ -x "$BIN" ] || { echo "✗ 界面编译失败"; exit 1; }

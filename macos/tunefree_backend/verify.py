@@ -8,32 +8,15 @@ OGG 逐页 CRC、FLAC 的 STREAMINFO、MP3 的帧头链。命令行加 --verify 
 from __future__ import annotations
 
 import struct
+import zlib
 
-_CRC_TABLE = None
-
-
-def _crc_table():
-    global _CRC_TABLE
-    if _CRC_TABLE is None:
-        table = []
-        for i in range(256):
-            value = i << 24
-            for _ in range(8):
-                if value & 0x80000000:
-                    value = ((value << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
-                else:
-                    value = (value << 1) & 0xFFFFFFFF
-            table.append(value)
-        _CRC_TABLE = table
-    return _CRC_TABLE
+# Ogg 使用非反射 CRC-32，逐字节翻转位序后交给 zlib，避免 Python 逐字节循环。
+_REVERSE = bytes(int(f"{b:08b}"[::-1], 2) for b in range(256))
 
 
 def _ogg_crc(data):
-    table = _crc_table()
-    crc = 0
-    for byte in data:
-        crc = ((crc << 8) & 0xFFFFFFFF) ^ table[((crc >> 24) & 0xFF) ^ byte]
-    return crc
+    crc = zlib.crc32(data.translate(_REVERSE), 0xFFFFFFFF) ^ 0xFFFFFFFF
+    return int.from_bytes(crc.to_bytes(4, "little").translate(_REVERSE), "big")
 
 
 def verify_ogg(data, check_crc=False):
@@ -57,6 +40,9 @@ def verify_ogg(data, check_crc=False):
         nseg = data[offset + 26]
         body_len = sum(data[offset + 27:offset + 27 + nseg])
         page_len = 27 + nseg + body_len
+        if offset + page_len > len(data):
+            detail = "第 %d 页不完整" % pages
+            break
         serial, seq = struct.unpack("<II", data[offset + 14:offset + 22])
         serials.add(serial)
         if prev_seq is not None and seq != (prev_seq + 1) & 0xFFFFFFFF:
@@ -121,7 +107,8 @@ def verify_mp3(data):
     limit = min(len(data), 64 * 1024)
     for i in range(limit - 4):
         b0, b1 = data[i], data[i + 1]
-        if b0 == 0xFF and (b1 & 0xE0) == 0xE0 and (b1 & 0x18) != 0x08:
+        if (b0 == 0xFF and b1 & 0xE6 == 0xE2 and b1 & 0x18 != 0x08
+                and data[i + 2] >> 4 != 15 and data[i + 2] & 0x0C != 0x0C):
             result["ok"] = True
             result["first_frame"] = i
             break
@@ -134,14 +121,23 @@ def verify_file(path, check_crc=False):
     """按扩展名选校验方式，扩展名不可信时再按头部嗅探一次。"""
     ext = path.lower().rsplit(".", 1)[-1]
     with open(path, "rb") as fh:
+        # 大封面可能超过 64KB，也可能包含看似帧头的 JPEG 字节。
+        header = fh.read(10)
+        if ext in ("flac", "mp3") and header.startswith(b"ID3") and len(header) == 10:
+            size = 0
+            for b in header[6:10]:
+                size = (size << 7) | (b & 0x7f)
+            fh.seek(10 + size)
+        else:
+            fh.seek(0)
+        if ext == "mp3":
+            return verify_mp3(fh.read(64 * 1024))
+        if ext == "flac":
+            return verify_flac(fh.read(42))
         data = fh.read()
 
     if ext == "ogg" or data[:4] == b"OggS":
         return verify_ogg(data, check_crc=check_crc)
-    if ext == "flac":
-        return verify_flac(data)
-    if ext == "mp3":
-        return verify_mp3(data)
     if data[:4] == b"fLaC":
         return verify_flac(data)
     return {"ok": False, "detail": "未知容器：%r" % data[:4]}

@@ -100,12 +100,12 @@ struct WallSidebar: View {
                             ToggleRow(title: "联网补全标签", detail: "向 QQ音乐查询封面、专辑、歌词", isOn: $model.onlineTags)
                             ToggleRow(title: "文件名补标签", detail: "从「歌手-歌名」回填", isOn: $model.fillTags)
                             ToggleRow(title: "另存歌词文件", detail: ".lrc，车机 / 播放器同步显示", isOn: $model.writeLrc)
-                            ToggleRow(title: "容器校验", detail: "逐页 CRC，确保无损坏", isOn: $model.verify)
-                            ToggleRow(title: "覆盖已有文件", detail: "默认跳过已转好的歌曲", isOn: $model.force)
+                            ToggleRow(title: "容器校验", detail: "检查音频头和 OGG 逐页 CRC", isOn: $model.verify)
+                            ToggleRow(title: "覆盖已有文件", detail: "关闭时复用未变化的有效输出", isOn: $model.force)
                             HStack {
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text("并行转码").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.textPrimary)
-                                    Text("同时处理的歌曲数").font(.system(size: 10.5)).foregroundStyle(Theme.textTertiary)
+                                    Text("并发上限，系统繁忙时自动降低").font(.system(size: 10.5)).foregroundStyle(Theme.textTertiary)
                                 }
                                 Spacer()
                                 Stepper(value: $model.jobs, in: 1...AppModel.maxJobs) {
@@ -224,7 +224,7 @@ private struct RunPanel: View {
     private var headline: String {
         switch model.phase {
         case .scanning: return "正在识别…"
-        case .running: return model.cancelling ? "正在停止" : "正在\(model.stage)"
+        case .running: return model.cancelling ? "正在停止" : "正在转换"
         case .finished:
             guard let s = model.summary else { return "完成" }
             if s.cancelled { return "已停止" }

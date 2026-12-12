@@ -163,6 +163,26 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(result["sample_rate"], 44100)
         self.assertEqual(result["channels"], 2)
 
+    def test_ogg_crc_vector_and_corruption(self):
+        self.assertEqual(verify._ogg_crc(b"123456789"), 0x89A1897F)
+        page = bytearray(b"OggS" + bytes(22) + b"\x01\x03abc")
+        page[22:26] = struct.pack("<I", verify._ogg_crc(page))
+        self.assertTrue(verify.verify_ogg(page, check_crc=True)["ok"])
+        page[-1] ^= 1
+        self.assertFalse(verify.verify_ogg(page, check_crc=True)["ok"])
+
+    def test_large_id3_cover_never_counts_as_audio(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "large-cover.mp3")
+            frame = b"\xff\xfb\x90\x00" + bytes(4092)
+            with open(path, "wb") as stream:
+                stream.write(b"ID3\x03\x00\x00\x00\x04\x00\x00")
+                stream.write(frame * 16)
+            self.assertFalse(verify.verify_file(path)["ok"])
+            with open(path, "ab") as stream:
+                stream.write(frame)
+            self.assertTrue(verify.verify_file(path)["ok"])
+
     def test_mp3_帧头(self):
         self.assertTrue(verify.verify_mp3(b"\xff\xfb\x90\x00" + bytes(4096))["ok"])
         self.assertFalse(verify.verify_mp3(bytes(4096))["ok"])

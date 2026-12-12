@@ -24,7 +24,7 @@
   <img src="assets/screenshot-home.png" width="860" alt="TuneFree home screen with album covers and import controls">
 </p>
 
-**3.2.2** brings consistent rounding to cards and controls across the home screen, workspace, and settings, with smaller radii on compact buttons. [Release notes](https://github.com/Dora-z/TuneFree_Mac/releases/tag/v3.2.2)
+**3.3.0** starts encoding as soon as the first track is ready and skips unchanged tracks on repeat exports. It also fixes filename collisions and protects previously saved FLAC files when switching to MP3 only. [Release notes](https://github.com/Dora-z/TuneFree_Mac/releases/tag/v3.3.0)
 
 ## What it does
 
@@ -62,10 +62,10 @@ The app bundles its own Python runtime and ffmpeg — **nothing else to install*
 - 🖼 **Cover wall**: as soon as a folder is opened, every song's album cover is looked up by its ID and laid out in the window (first time online, cached afterwards); conversion progress is drawn right on the covers
 - 💿 **Album previews on the home screen**: samples covers from the QQ Music downloads folder and rotates them while the home screen is active
 - 🎵 Batch processing, walks subfolders
-- 🎚 MP3 only / MP3 + lossless FLAC / lossless only; MP3 at 128k, 192k or 320k
+- 🎚 MP3 only / MP3 + lossless FLAC / lossless only. MP3 supports 128k, 192k and 320k. Lossless only keeps FLAC files and still converts lossy OGG tracks to MP3.
 - 🏷 **Complete tags**: looks the song up on QQ Music by its ID — title, all artists, album, year, track number, genre, label — and embeds the **800×800 album cover** and **lyrics** (optional `.lrc` file for synced lyrics). A result is only used if title, artist and duration match the file (when it was found by the song ID stored in the file and the length matches, a renamed artist, an alias or a typo in the file's tags doesn't block it); otherwise the file's own tags and the `Artist-Title` file name are used
 - ✅ Optional container checks (OGG page CRC, FLAC STREAMINFO, MP3 frame headers)
-- ⚡ Skips songs already converted; parallel encoding, using half the CPU cores by default (adjustable under Options in the sidebar)
+- ⚡ Skips unchanged tracks when overwriting is off. Parallel encoding defaults to half the CPU cores and scales down under load. Adjust the limit under Options in the sidebar.
 - 📋 Live per-track status, failure reasons with suggestions, full log
 - ⚙️ Settings page (gear at the top right, or ⌘,): version, repository link, update check, appearance, completion alert, environment status, cover cache
 - 🌗 Light and dark mode follow the system (or pick one in Settings)
@@ -91,6 +91,8 @@ The app isn't notarized, so macOS blocks it the first time: in Applications, **r
 **"Can't get key" / "login expired"** — `musicex` files don't carry their key. TuneFree reads QQ Music's local login state and asks QQ Music's official API for that song's key. Log in to QQ Music once, then press "再次转换" (Convert again). Files forwarded from someone else can't be decrypted, because the key is bound to the account that downloaded them.
 
 **QQ Music from the App Store: the permission prompt flashes and disappears, every song fails** — the App Store version is sandboxed, so its songs and login live in its private container, and macOS's "access data from other apps" prompt only lasts as long as the process that asked. Open System Settings → Privacy & Security → **Full Disk Access** and turn TuneFree on (click "+" to add it if it's not listed). TuneFree shows a banner with a direct link when it detects this.
+
+**How do I avoid converting the same songs twice?** Turn off “覆盖已有文件” (overwrite existing files). TuneFree keeps path hashes, file sizes, modification times and export settings in a hidden `.tunefree.sqlite3` file in the output folder. It checks existing files before reusing them. For older exports without an index, only the filename and container can be checked. Enable overwriting to rebuild them with new settings.
 
 **Does it upload my music?** No. It talks to QQ Music's official API for two things: the key for `musicex` files (required to decrypt), and tag lookup by song ID (cover, album, lyrics; no login). Turn off "联网补全标签" (online tags) under Advanced, or pass `--no-online-tags`, to skip the tag lookup.
 

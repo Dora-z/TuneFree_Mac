@@ -5,6 +5,8 @@ import os
 import sys
 import tempfile
 import unittest
+import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -12,6 +14,17 @@ from tunefree_backend import cli, meta
 
 
 class HomeCoversTest(unittest.TestCase):
+    def test_concurrent_album_requests_download_once(self):
+        def download(_):
+            time.sleep(0.03)
+            return b"\xff\xd8\xff" + bytes(2048)
+        with tempfile.TemporaryDirectory() as root:
+            client = meta.Client(cache_dir=root)
+            with patch.object(client, "_open", side_effect=download) as fetch, ThreadPoolExecutor(8) as workers:
+                files = list(workers.map(client.cover, ["album"] * 8))
+            self.assertEqual(set(files), {os.path.join(root, "album.jpg")})
+            fetch.assert_called_once()
+
     def test_cached_only_never_fetches_or_downloads(self):
         with tempfile.TemporaryDirectory() as root:
             os.makedirs(os.path.join(root, 'songs'))

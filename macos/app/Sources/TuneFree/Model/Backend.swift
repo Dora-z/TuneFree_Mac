@@ -63,7 +63,6 @@ struct BackendLocator {
 /// 起一个后端进程，逐行把 JSON 事件丢回主线程。
 final class BackendProcess {
     private let process = Process()
-    private var buffer = Data()
     private let onEvent: ([String: Any]) -> Void
     private let onExit: (Int32) -> Void
     private let onRawLine: (String) -> Void
@@ -98,62 +97,44 @@ final class BackendProcess {
         process.standardError = err
         process.standardInput = FileHandle.nullDevice
 
-        out.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard let self, !data.isEmpty else { return }
-            self.consume(data)
-        }
-        err.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard let self, !data.isEmpty,
-                  let text = String(data: data, encoding: .utf8) else { return }
-            for line in text.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).isEmpty {
-                let s = String(line)
-                DispatchQueue.main.async { self.onRawLine(s) }
+        try process.run()
+        // 每条管道只有一个读取者。两边都读到 EOF 并提交尾批事件后才允许界面结算。
+        let readers = DispatchGroup()
+        for (pipe, json) in [(out, true), (err, false)] {
+            DispatchQueue.global(qos: .userInitiated).async(group: readers) {
+                self.read(pipe.fileHandleForReading, json: json)
             }
         }
-        process.terminationHandler = { [weak self] proc in
-            out.fileHandleForReading.readabilityHandler = nil
-            err.fileHandleForReading.readabilityHandler = nil
-            // 把管道里剩下的读干净
-            let rest = out.fileHandleForReading.readDataToEndOfFile()
-            guard let self else { return }
-            if !rest.isEmpty { self.consume(rest) }
-            self.flushTail()
-            let code = proc.terminationStatus
+        readers.notify(queue: .global(qos: .userInitiated)) {
+            self.process.waitUntilExit()
+            let code = self.process.terminationStatus
             DispatchQueue.main.async { self.onExit(code) }
         }
-        try process.run()
     }
 
-    private let lock = NSLock()
-
-    private func consume(_ data: Data) {
-        lock.lock()
-        buffer.append(data)
-        var lines: [Data] = []
-        while let nl = buffer.firstIndex(of: 0x0A) {
-            lines.append(buffer.subdata(in: buffer.startIndex..<nl))
-            buffer.removeSubrange(buffer.startIndex...nl)
-        }
-        lock.unlock()
-        for line in lines { dispatch(line) }
-    }
-
-    private func flushTail() {
-        lock.lock()
-        let tail = buffer
-        buffer.removeAll()
-        lock.unlock()
-        if !tail.isEmpty { dispatch(tail) }
-    }
-
-    private func dispatch(_ line: Data) {
-        guard !line.isEmpty else { return }
-        if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
-            DispatchQueue.main.async { self.onEvent(obj) }
-        } else if let s = String(data: line, encoding: .utf8) {
-            DispatchQueue.main.async { self.onRawLine(s) }
+    private func read(_ handle: FileHandle, json: Bool) {
+        var buffer = Data()
+        while true {
+            let chunk = handle.availableData
+            if chunk.isEmpty && buffer.isEmpty { break }
+            if chunk.isEmpty { buffer.append(0x0A) } else { buffer.append(chunk) }
+            var batch: [() -> Void] = []
+            var start = buffer.startIndex
+            while let end = buffer[start...].firstIndex(of: 0x0A) {
+                let line = buffer[start..<end]
+                start = end + 1
+                guard !line.isEmpty else { continue }
+                if json, let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
+                    batch.append { self.onEvent(event) }
+                } else if let text = String(data: line, encoding: .utf8) {
+                    batch.append { self.onRawLine(text) }
+                }
+            }
+            buffer.removeSubrange(buffer.startIndex..<start)
+            if !batch.isEmpty {
+                DispatchQueue.main.async { [batch] in batch.forEach { $0() } }
+            }
+            if chunk.isEmpty { break }
         }
     }
 
