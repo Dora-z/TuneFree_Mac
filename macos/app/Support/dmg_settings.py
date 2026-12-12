@@ -8,7 +8,7 @@ import os
 app = defines["app"]                       # noqa: F821  （dmgbuild 注入）
 app_name = os.path.basename(app)
 
-format = "ULFO"                             # LZFSE 压缩：比 UDZO 小，macOS 10.11+ 都能开
+format = "ULMO"                             # LZMA 压缩，减小下载体积
 filesystem = "HFS+"
 files = [app]
 symlinks = {"Applications": "/Applications"}

@@ -24,7 +24,7 @@
   <img src="assets/screenshot-home.png" width="860" alt="TuneFree home screen with album covers and import controls">
 </p>
 
-**3.3.0** starts encoding as soon as the first track is ready and skips unchanged tracks on repeat exports. It also fixes filename collisions and protects previously saved FLAC files when switching to MP3 only. [Release notes](https://github.com/Dora-z/TuneFree_Mac/releases/tag/v3.3.0)
+**3.3.1** reduces the download to 7.9 MB on Apple silicon and 13.1 MB on Intel. Once installed, the updater shows the release notes for every version since the one you have. [Release notes](https://github.com/Dora-z/TuneFree_Mac/releases/tag/v3.3.1)
 
 ## What it does
 
@@ -123,6 +123,6 @@ For **personal study and use** only: decrypt music you legally downloaded, to pl
 
 - Based on [zksbx/TuneFree](https://github.com/zksbx/TuneFree) (the Windows version).
   Since 3.0.0 this project uses its own version numbers (earlier `2.1.3-mac.N` releases followed the original repo's numbering)
-- [FFmpeg](https://ffmpeg.org/) — audio encoding
+- [FFmpeg](https://ffmpeg.org/) + [LAME](https://lame.sourceforge.io/) — audio processing and MP3 encoding. [Download the sources and build script for 3.3.1](https://github.com/Dora-z/TuneFree_Mac/releases/download/v3.3.1/TuneFree-3.3.1-audio-sources.tar)
 - [Unlock Music](https://github.com/unlock-music/unlock-music) — format research
 - [PyInstaller](https://pyinstaller.org/) — bundling the Python runtime

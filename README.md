@@ -24,7 +24,7 @@
   <img src="assets/screenshot-home.png" width="860" alt="TuneFree 首页，展示唱片封面和文件导入入口">
 </p>
 
-**3.3.0** 支持边解密边转码，重复导出时可跳过未变化的歌曲。修复了同名歌曲互相覆盖、切换输出格式后误删 FLAC 等问题。[查看发布说明](https://github.com/Dora-z/TuneFree_Mac/releases/tag/v3.3.0)
+**3.3.1** 的安装包已缩小至约 7.9 MB（Apple 芯片）和 13.1 MB（Intel）。安装后再检查更新时，可以按版本查看从当前版本到最新版之间的全部更新说明。[查看发布说明](https://github.com/Dora-z/TuneFree_Mac/releases/tag/v3.3.1)
 
 ## 它解决什么问题
 
@@ -193,6 +193,6 @@ TuneFree_Mac/
 
 - 基于 [zksbx/TuneFree](https://github.com/zksbx/TuneFree)（Windows 版，作者 曾困睡不醒）。
   从 3.0.0 起使用本项目自己的版本号（之前的 `2.1.3-mac.N` 沿用了原仓库的版本号）
-- [FFmpeg](https://ffmpeg.org/) — 音频转码
+- [FFmpeg](https://ffmpeg.org/) + [LAME](https://lame.sourceforge.io/) — 音频转码与 MP3 编码。[下载 3.3.1 所用源码和构建脚本](https://github.com/Dora-z/TuneFree_Mac/releases/download/v3.3.1/TuneFree-3.3.1-audio-sources.tar)
 - [Unlock Music](https://github.com/unlock-music/unlock-music) — 加密格式的解析经验
 - [PyInstaller](https://pyinstaller.org/) — 打包 Python 运行时

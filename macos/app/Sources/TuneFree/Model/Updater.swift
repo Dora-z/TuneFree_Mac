@@ -6,11 +6,9 @@ import Observation
 struct ReleaseInfo: Equatable {
     let tag: String           // v3.0.0
     let version: String       // 3.0.0
-    let title: String
-    let notes: String
+    var history: ReleaseHistory
     let pageURL: URL
     let downloadURL: URL?     // 对应本机芯片的 DMG
-    let publishedAt: Date?
     var sha256: String? = nil // GitHub 给每个发布文件算的 SHA-256（App 内更新用它校验）
 }
 
@@ -66,26 +64,8 @@ final class Updater {
         currentVersion == "0-dev" ? "开发版" : currentVersion
     }
 
-    /// 把 3.0.1 拆成 [3, 0, 1]（旧版的 2.1.3-mac.12 是 [2, 1, 3, 12]）逐段比较
-    static func numbers(_ version: String) -> [Int] {
-        var out: [Int] = []
-        var current = ""
-        for ch in version {
-            if ch.isNumber { current.append(ch) } else if !current.isEmpty { out.append(Int(current) ?? 0); current = "" }
-        }
-        if !current.isEmpty { out.append(Int(current) ?? 0) }
-        return out
-    }
-
     static func isNewer(_ remote: String, than local: String) -> Bool {
-        let a = numbers(remote), b = numbers(local)
-        guard !a.isEmpty else { return false }
-        for i in 0..<max(a.count, b.count) {
-            let x = i < a.count ? a[i] : 0
-            let y = i < b.count ? b[i] : 0
-            if x != y { return x > y }
-        }
-        return false
+        ReleaseHistory.isNewer(remote, than: local)
     }
 
     static var archSuffix: String {
@@ -141,8 +121,10 @@ final class Updater {
             do {
                 self.defaults.set(Date(), forKey: "updateLastChecked")
                 switch result {
-                case .success(let release):
+                case .success(var release):
                     if Self.isNewer(release.version, than: Self.currentVersion) {
+                        // 历史列表只提供展示内容。下载、校验和跳过版本始终以 latest 为准。
+                        release.history = await release.history.loading(after: Self.currentVersion, page: Self.historyPage)
                         self.state = .available(release)
                         let skipped = self.defaults.string(forKey: "updateSkippedVersion")
                         if manual || skipped != release.version {
@@ -180,13 +162,26 @@ final class Updater {
         return req
     }
 
+    private static func historyPage(_ number: Int) async throws -> [[String: Any]] {
+        let url = URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=100&page=\(number)")!
+        var req = request(url)
+        req.timeoutInterval = 6
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await session.data(for: req)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            throw URLError(.badServerResponse)
+        }
+        return rows
+    }
+
     private static func fromAPI() async throws -> ReleaseInfo {
         var req = request(URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         let (data, response) = try await Updater.session.data(for: req)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let tag = json["tag_name"] as? String else {
+              let tag = json["tag_name"] as? String, let latest = ReleaseHistory.Entry(json) else {
             throw URLError(.badServerResponse)
         }
         let assets = json["assets"] as? [[String: Any]] ?? []
@@ -196,11 +191,8 @@ final class Updater {
             d.lowercased().hasPrefix("sha256:") ? String(d.dropFirst(7)).lowercased() : nil
         }
         let page = (json["html_url"] as? String).flatMap(URL.init(string:)) ?? releasesURL
-        let published = (json["published_at"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
-        return ReleaseInfo(tag: tag, version: versionFromTag(tag), title: json["name"] as? String ?? tag,
-                           notes: json["body"] as? String ?? "", pageURL: page,
-                           downloadURL: download ?? guessedDownload(tag), publishedAt: published,
-                           sha256: digest)
+        return ReleaseInfo(tag: tag, version: latest.version, history: ReleaseHistory(latest),
+                           pageURL: page, downloadURL: download ?? guessedDownload(tag), sha256: digest)
     }
 
     /// github.com/<repo>/releases/latest 会跳到 /releases/tag/<tag>，不走 API、不受限流
@@ -210,8 +202,9 @@ final class Updater {
             throw URLError(.badServerResponse)
         }
         let tag = final.lastPathComponent.removingPercentEncoding ?? final.lastPathComponent
-        return ReleaseInfo(tag: tag, version: versionFromTag(tag), title: "TuneFree for Mac \(versionFromTag(tag))",
-                           notes: "", pageURL: final, downloadURL: guessedDownload(tag), publishedAt: nil)
+        guard let latest = ReleaseHistory.Entry(["tag_name": tag]) else { throw URLError(.badServerResponse) }
+        return ReleaseInfo(tag: tag, version: latest.version, history: ReleaseHistory(latest),
+                           pageURL: final, downloadURL: guessedDownload(tag))
     }
 
     private static func versionFromTag(_ tag: String) -> String {
@@ -227,29 +220,4 @@ final class Updater {
         URL(string: "https://github.com/\(repo)/releases/download/\(tag)/TuneFree-\(versionFromTag(tag))-\(archSuffix).dmg")
     }
 
-    /// 发布说明里给界面看的部分：去掉表格、代码块、校验值和页脚
-    static func readableNotes(_ notes: String) -> String {
-        var lines: [String] = []
-        var inCode = false
-        for raw in notes.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = String(raw)
-            if line.hasPrefix("```") { inCode.toggle(); continue }
-            if inCode || line.hasPrefix("|") { continue }
-            if line.hasPrefix("---") || line.contains("Generated with") { break }
-            if line.hasPrefix("### 下载") || line.hasPrefix("### 校验") || line.hasPrefix("### 第一次打开") { break }
-            if line.hasPrefix("## ") && lines.allSatisfy({ $0.trimmingCharacters(in: .whitespaces).isEmpty }) {
-                continue   // 第一行标题就是版本名，弹窗标题里已经有了
-            }
-            if line.hasPrefix("- ") {
-                lines.append("•  " + line.dropFirst(2))
-            } else if line.hasPrefix("  ") && !(lines.last ?? "").isEmpty && (lines.last ?? "").hasPrefix("•") {
-                lines.append("    " + line.trimmingCharacters(in: .whitespaces))
-            } else {
-                lines.append(line)
-            }
-        }
-        var text = lines.joined(separator: "\n")
-        while text.contains("\n\n\n") { text = text.replacingOccurrences(of: "\n\n\n", with: "\n\n") }
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
 }

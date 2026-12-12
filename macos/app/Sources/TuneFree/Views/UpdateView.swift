@@ -27,34 +27,57 @@ struct UpdateView: View {
     }
 
     private func available(_ release: ReleaseInfo) -> some View {
-        VStack(alignment: .leading, spacing: 18) {
+        let history = release.history
+        let count = history.incomplete ? "" : " · 共 \(history.entries.count) 个版本"
+        return VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 14) {
                 LogoMark().frame(width: 46, height: 46)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("发现新版本 \(release.version)")
                         .font(.system(size: 20, weight: .bold))
                         .foregroundStyle(Theme.textPrimary)
-                    Text("当前版本 \(Updater.displayVersion)\(release.publishedAt.map { " · 发布于 " + $0.formatted(date: .abbreviated, time: .omitted) } ?? "")")
+                    Text("当前版本 \(Updater.displayVersion)\(count)")
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.textSecondary)
                 }
             }
 
-            let notes = Updater.readableNotes(release.notes)
-            if !notes.isEmpty {
-                ScrollView {
-                    Text(markdown(notes))
-                        .font(.system(size: 12.5))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if history.incomplete {
+                        HStack {
+                            Text("部分更新说明未能加载")
+                            Link("在 GitHub 查看全部", destination: Updater.releasesURL)
+                        }
+                        .font(.system(size: 12))
                         .foregroundStyle(Theme.textSecondary)
-                        .lineSpacing(3)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(14)
+                    }
+                    ForEach(history.entries, id: \.version) { entry in
+                        if entry.version != release.version { Divider() }
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            Text("v\(entry.version)")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(Theme.textPrimary)
+                            if let date = entry.date {
+                                Text(date.formatted(date: .abbreviated, time: .omitted))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Theme.textSecondary)
+                            }
+                        }
+                        Text(markdown(entry.text.isEmpty ? "暂无更新说明" : entry.text))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineSpacing(3)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                .frame(maxHeight: 260)
-                .background(Theme.roundedShape.fill(Theme.overlay(0.04)))
-                .overlay(Theme.roundedShape.strokeBorder(Theme.overlay(0.08), lineWidth: 0.8))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
             }
+            .frame(height: 260)
+            .background(Theme.roundedShape.fill(Theme.overlay(0.04)))
+            .overlay(Theme.roundedShape.strokeBorder(Theme.overlay(0.08), lineWidth: 0.8))
 
             installStatus(release)
 

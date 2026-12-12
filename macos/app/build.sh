@@ -145,7 +145,7 @@ build_arch() {
     echo "==> 打包 Python 后端（$("${RUN[@]}" "$PY" -c 'import sys; print(sys.version.split()[0])')，${ARCH}）"
     [ -x "$VENV/bin/python" ] || "${RUN[@]}" "$PY" -m venv "$VENV"
     "${RUN[@]}" "$VENV/bin/python" -m pip install -q --upgrade pip
-    "${RUN[@]}" "$VENV/bin/python" -m pip install -q pyinstaller imageio-ffmpeg
+    "${RUN[@]}" "$VENV/bin/python" -m pip install -q pyinstaller
     rm -rf "$BUILD/pyi-$ARCH" "$BACKEND"
     "${RUN[@]}" "$VENV/bin/python" -m PyInstaller \
       --noconfirm --clean --onedir --console \
@@ -158,20 +158,24 @@ build_arch() {
       --exclude-module imageio_ffmpeg --exclude-module imageio --exclude-module numpy \
       --log-level WARN \
       main.py
-
-    echo "==> 内置 ffmpeg"
-    local FFMPEG_SRC
-    FFMPEG_SRC="$("${RUN[@]}" "$VENV/bin/python" -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')"
-    cp "$FFMPEG_SRC" "$BACKEND/ffmpeg"
-    chmod +x "$BACKEND/ffmpeg"
   fi
-  [ -x "$BACKEND/ffmpeg" ] || { echo "✗ 后端里没有 ffmpeg"; exit 1; }
+  if [ "$("$BACKEND/TuneFreeBackend" --version)" != "TuneFree $VERSION" ]; then
+    echo "✗ 后端版本不匹配，请去掉 --reuse-backend 重新构建"
+    exit 1
+  fi
+
+  pick_sdk "$ARCH"
+  echo "==> 构建精简 ffmpeg ($ARCH)"
+  if ! bash "$HERE/build_audio.sh" "$ARCH" "$BUILD/audio" >"$BUILD/audio-$ARCH.log" 2>&1; then
+    tail -30 "$BUILD/audio-$ARCH.log" >&2
+    exit 1
+  fi
+  cp "$BUILD/audio/$ARCH/ffmpeg" "$BACKEND/ffmpeg"
   for bin in "$BACKEND/TuneFreeBackend" "$BACKEND/ffmpeg"; do
     lipo -archs "$bin" | tr ' ' '\n' | grep -qx "$ARCH" || { echo "✗ $(basename "$bin") 不是 $ARCH：$(lipo -archs "$bin")"; exit 1; }
   done
 
   # 2) 界面
-  pick_sdk "$ARCH"
   [ -n "${SDKROOT:-}" ] && echo "==> SDK：$SDKROOT"
   echo "==> 编译 SwiftUI 界面（${ARCH}）"
   ( cd "$HERE" && swift build -c release --arch "$ARCH" 2>&1 | sed -E '/^\[|^Building|^Compiling|^Write/d' )
@@ -187,6 +191,7 @@ build_arch() {
   cp "$BIN" "$APP/Contents/MacOS/TuneFree"
   cp "$ICONWORK/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
   ditto "$BACKEND" "$APP/Contents/Resources/TuneFreeBackend"
+  ditto "$BUILD/audio/$ARCH/licenses" "$APP/Contents/Resources/AudioLicenses"
   sed -e "s/__VERSION__/$SHORT_VERSION/g" -e "s/__BUILD__/$VERSION/g" \
     "$HERE/Support/Info.plist" > "$APP/Contents/Info.plist"
   printf 'APPL????' > "$APP/Contents/PkgInfo"
@@ -210,7 +215,8 @@ build_arch() {
     while IFS= read -r -d '' fw; do codesign "${SIGN_OPTS[@]}" "$fw" 2>/dev/null || true; done
   codesign "${SIGN_OPTS[@]}" "$APP/Contents/MacOS/TuneFree"
   codesign "${SIGN_OPTS[@]}" "$APP"
-  codesign --verify --deep --strict "$APP" && echo "    签名校验通过"
+  codesign --verify --deep --strict "$APP"
+  echo "    签名校验通过"
 
   # 5) 自检（Intel 版在 Apple 芯片上走 Rosetta）
   echo "==> 包内自检"

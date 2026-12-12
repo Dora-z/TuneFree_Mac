@@ -16,7 +16,7 @@ bash app/build.sh --no-dmg           # 只要 .app
 
 只需要 Xcode 命令行工具（`xcode-select --install`）。脚本会：
 
-1. 用 PyInstaller 把后端打成 `TuneFreeBackend/`（内置 Python 运行时：arm64 用 3.9，x86_64 用 3.12），再塞一份静态 ffmpeg；
+1. 用 PyInstaller 把后端打成 `TuneFreeBackend/`（内置 Python 运行时：arm64 用 3.9，x86_64 用 3.12），再用 `build_audio.sh` 构建只含所需音频和封面功能的 ffmpeg；
 2. `swift build -c release` 编界面。新版 SDK 的 `@State` 是宏、宏插件只随完整 Xcode 提供，
    所以没有 Xcode 时脚本会自动挑一个能编过的 SDK；
 3. 画图标（`Support/make_icon.swift`）、组装 `.app`、由内到外签名、跑一遍包内自检、做 DMG。
@@ -24,9 +24,15 @@ bash app/build.sh --no-dmg           # 只要 .app
 签名默认是 ad-hoc。别人第一次打开要「右键 → 打开」（或 系统设置 → 隐私与安全性 → 仍要打开）。
 有开发者证书时：`CODESIGN_ID="Developer ID Application: …" bash app/build.sh`，会开启 hardened runtime，之后可以去公证。
 
+### 音频组件
+
+首次构建会下载 FFmpeg、LAME 和编译工具 pkgconf 的源码，按 SHA-256 验证后在本地编译。源码缓存在 `macos/.build/audio/sources/`，编译结果按架构缓存。可以设置 `BUILD_JOBS` 调节编译并发数。应用内附 FFmpeg 和 LAME 的许可文件，位于 `Contents/Resources/AudioLicenses/`。
+
+也可以把发布页的 `audio-sources.tar` 解压，在解压目录运行 `bash build_audio.sh arm64 "$PWD"` 或 `bash build_audio.sh x86_64 "$PWD"`，使用包内源码重新编译对应架构的 ffmpeg。
+
 ### 两种芯片
 
-每种芯片单独一个包（不做通用二进制，单个下载更小）：arm64 版约 26 MB，x86_64 版约 38 MB（Intel 版 ffmpeg 更大）。
+DMG 使用 LZMA（ULMO）压缩。3.3.1 的 arm64 版约 7.9 MB，x86_64 版约 13.1 MB。
 
 - **界面**：`swift build --arch <架构>` 直接交叉编译。
 - **后端**：PyInstaller 只能打「运行它的那个 Python」的架构。arm64 默认用系统 `python3`；
@@ -36,6 +42,18 @@ bash app/build.sh --no-dmg           # 只要 .app
 - 在 Apple 芯片上交叉打 Intel 版需要 Rosetta（`softwareupdate --install-rosetta`），包内自检也在 Rosetta 下跑。
   脚本会给 `lipo` 等工具套一层，让它们原生运行（命令行工具的 `libxcrun` 只有 arm64）。
 - 每个包组装后都会检查主程序、后端和 ffmpeg 的架构是否对得上。
+
+## 应用内更新
+
+从 3.3.1 开始，有新版本时会分页读取 GitHub Releases，按版本号从新到旧展示已安装版本之后、截至最新版的所有正式更新。安装包和校验值始终取自最新版。历史列表请求失败时保留已获取的内容，并提供 GitHub 链接。
+
+在 `macos/app` 下可以离线检查版本排序、范围、分页和加载失败的处理。
+
+```bash
+mkdir -p .build
+xcrun swiftc Sources/TuneFree/Model/ReleaseHistory.swift Tests/ReleaseHistoryTests.swift -o .build/test-history
+.build/test-history
+```
 
 ## 开发
 
